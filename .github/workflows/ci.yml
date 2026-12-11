@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  backend-lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Lint (ruff)
+        run: ruff check hub/ runner/ tests/
+      - name: Run unit, adapter, smoke & hardening tests (no Docker required)
+        run: |
+          pytest -v \
+            --ignore=tests/test_phase6_real_env.py \
+            -k "not test_drill_5_mysql8_redis7 and not test_redis_lua_dual_layer_tenant_quota"
+
+  web-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+      - name: Build web SPA
+        working-directory: web
+        run: |
+          npm ci
+          npm run build

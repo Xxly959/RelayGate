@@ -1,0 +1,115 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change_me_root_password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-relaygate}
+      MYSQL_APP_USER: ${MYSQL_APP_USER:-relaygate}
+      MYSQL_APP_PASSWORD: ${MYSQL_APP_PASSWORD:-change_me_app_password}
+    volumes:
+      - ./deploy/mysql/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD:-change_me_root_password}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  hub-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.hub
+    environment:
+      HUB_HOST: 0.0.0.0
+      HUB_PORT: 8000
+      HUB_INSTANCE_ID: hub-1
+      DATABASE_URL: mysql+asyncmy://${MYSQL_APP_USER:-relaygate}:${MYSQL_APP_PASSWORD:-change_me_app_password}@mysql:3306/${MYSQL_DATABASE:-relaygate}
+      REDIS_URL: redis://redis:6379/0
+      PROXY_PUBLIC_BASE_URL: http://nginx/proxy/v1
+      SSE_RECONCILE_INTERVAL_SEC: "5.0"
+      WORKSPACE_ROOT: /data/workspaces
+      UPSTREAM_OPENAI_BASE_URL: ${UPSTREAM_OPENAI_BASE_URL:-https://api.openai.com/v1}
+      UPSTREAM_OPENAI_API_KEY: ${UPSTREAM_OPENAI_API_KEY:-}
+      UPSTREAM_DEFAULT_MODEL: ${UPSTREAM_DEFAULT_MODEL:-gpt-4o-mini}
+    volumes:
+      - workspaces:/data/workspaces
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz')"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  hub-2:
+    build:
+      context: .
+      dockerfile: Dockerfile.hub
+    environment:
+      HUB_HOST: 0.0.0.0
+      HUB_PORT: 8000
+      HUB_INSTANCE_ID: hub-2
+      DATABASE_URL: mysql+asyncmy://${MYSQL_APP_USER:-relaygate}:${MYSQL_APP_PASSWORD:-change_me_app_password}@mysql:3306/${MYSQL_DATABASE:-relaygate}
+      REDIS_URL: redis://redis:6379/0
+      PROXY_PUBLIC_BASE_URL: http://nginx/proxy/v1
+      SSE_RECONCILE_INTERVAL_SEC: "5.0"
+      WORKSPACE_ROOT: /data/workspaces
+      UPSTREAM_OPENAI_BASE_URL: ${UPSTREAM_OPENAI_BASE_URL:-https://api.openai.com/v1}
+      UPSTREAM_OPENAI_API_KEY: ${UPSTREAM_OPENAI_API_KEY:-}
+      UPSTREAM_DEFAULT_MODEL: ${UPSTREAM_DEFAULT_MODEL:-gpt-4o-mini}
+    volumes:
+      - workspaces:/data/workspaces
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz')"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "8000:80"
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      hub-1:
+        condition: service_healthy
+      hub-2:
+        condition: service_healthy
+
+  runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.runner
+    environment:
+      RUNNER_HUB_URL: ws://nginx/ws/runners
+      RUNNER_ID: runner-compose-1
+      RUNNER_DATA_DIR: /data/runner
+      RUNNER_HARNESSES: mock,pi,dsh
+    volumes:
+      - workspaces:/data/workspaces
+      - runner_data:/data/runner
+    depends_on:
+      - nginx
+
+volumes:
+  mysql_data:
+  workspaces:
+  runner_data:

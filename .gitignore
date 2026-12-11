@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Environment & local state
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3*
+
+# Web
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
+# IDE & OS
+.DS_Store
+.vscode/
+.idea/
+
+# Local learning notes & reference repos
+.local-only/
+reference-soduwork/
+tests/load/eval_cache/
