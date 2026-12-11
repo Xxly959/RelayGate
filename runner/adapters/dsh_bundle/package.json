@@ -1,0 +1,1 @@
+{"name": "@relaygate/dsh-managed-gateway", "version": "1.0.0", "private": true, "dsh": {"bundle": {"patch": "./cordis.patch.yml"}}}

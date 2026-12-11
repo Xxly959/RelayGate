@@ -1,0 +1,8 @@
+# RelayGate managed DeepSeek Harness gateway patch (references env var only, zero secrets on disk)
+- id: llm-pi-ai
+  config:
+    providers: !!js "JSON.parse(process.env.RELAYGATE_DSH_PROVIDERS || '{}')"
+
+- id: compaction-basic
+  disabled: false
+  config: !!js "JSON.parse(process.env.RELAYGATE_DSH_COMPACTION || '{}')"
