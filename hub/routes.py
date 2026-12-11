@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket
@@ -636,6 +639,194 @@ async def get_run_usage_route(run_id: str, request: Request) -> dict[str, Any]:
         "total_estimated_tokens": total_estimated,
         "total_requests": total_requests,
         "nodes": list(by_node.values()),
+    }
+
+
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_ARTIFACT_EXCLUDE_DIRS = {".git", ".relaygate", "__pycache__", ".pytest_cache", "node_modules"}
+
+
+def _parse_unified_diff(diff_text: str) -> list[dict[str, Any]]:
+    lines: list[dict[str, Any]] = []
+    old_ln = 0
+    new_ln = 0
+    for raw in diff_text.splitlines():
+        if raw.startswith("--- ") or raw.startswith("+++ "):
+            continue
+        m = _HUNK_RE.match(raw)
+        if m:
+            old_ln = int(m.group(1))
+            new_ln = int(m.group(2))
+            lines.append({"type": "hunk", "old_line": None, "new_line": None, "text": raw})
+            continue
+        if raw.startswith("+"):
+            lines.append({"type": "add", "old_line": None, "new_line": new_ln, "text": raw[1:]})
+            new_ln += 1
+        elif raw.startswith("-"):
+            lines.append({"type": "del", "old_line": old_ln, "new_line": None, "text": raw[1:]})
+            old_ln += 1
+        elif raw.startswith(" "):
+            lines.append({"type": "ctx", "old_line": old_ln, "new_line": new_ln, "text": raw[1:]})
+            old_ln += 1
+            new_ln += 1
+    return lines
+
+
+def _norm_rel(path: str) -> str:
+    clean = str(path or "").strip().replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean.lstrip("/")
+
+
+def _safe_read_workspace_file(ws_root: str, rel_path: str, max_bytes: int = 131072) -> tuple[str | None, int, bool]:
+    base = os.path.realpath(os.path.abspath(ws_root))
+    candidate = os.path.realpath(os.path.abspath(os.path.join(base, rel_path)))
+    try:
+        if os.path.commonpath((base, candidate)) != base:
+            return None, 0, False
+    except ValueError:
+        return None, 0, False
+    fpath = Path(candidate)
+    if not fpath.is_file() or fpath.is_symlink():
+        return None, 0, False
+    try:
+        raw = fpath.read_bytes()
+    except OSError:
+        return None, 0, False
+    size = len(raw)
+    if b"\x00" in raw[:4096]:
+        return None, size, False
+    truncated = size > max_bytes
+    if truncated:
+        raw = raw[:max_bytes]
+    return raw.decode("utf-8", errors="replace"), size, truncated
+
+
+@router.get("/api/runs/{run_id}/artifacts")
+async def get_run_artifacts_route(run_id: str, request: Request) -> dict[str, Any]:
+    ctx = request.app.state.ctx
+    principal = resolve_principal(request, min_role="viewer")
+    async with ctx.db.session() as session:
+        run = await session.get(WorkflowRun, run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        assert_tenant_access(principal, run.tenant_id)
+        nodes = list((await session.scalars(select(NodeRun).where(NodeRun.run_id == run_id))).all())
+
+    # Collect review findings indexed by normalized path & basename
+    findings_by_path: dict[str, list[dict[str, Any]]] = {}
+    findings_by_base: dict[str, list[dict[str, Any]]] = {}
+    for n in nodes:
+        verdict = n.review_verdict_json
+        if not isinstance(verdict, dict):
+            continue
+        for f in verdict.get("findings") or []:
+            if not isinstance(f, dict):
+                continue
+            item = {
+                "reviewer_node": n.node_key,
+                "reviewer_name": n.name,
+                "severity": str(f.get("severity") or "major"),
+                "file": _norm_rel(str(f.get("file") or "")),
+                "line": f.get("line"),
+                "message": str(f.get("message") or ""),
+                "evidence_ref": f.get("evidence_ref"),
+            }
+            if item["file"]:
+                findings_by_path.setdefault(item["file"], []).append(item)
+                findings_by_base.setdefault(os.path.basename(item["file"]), []).append(item)
+
+    # Collect changed_files and file_diffs from agent nodes
+    file_entries: dict[str, dict[str, Any]] = {}
+    for n in nodes:
+        out = n.output_json
+        if not isinstance(out, dict):
+            continue
+        subdir = _norm_rel(n.workdir_subdir) if n.workdir_subdir not in {"", "."} else ""
+        raw_diffs = out.get("file_diffs") if isinstance(out.get("file_diffs"), dict) else {}
+        for cf in out.get("changed_files") or []:
+            if not isinstance(cf, dict):
+                continue
+            raw_rel = _norm_rel(str(cf.get("path") or ""))
+            if not raw_rel:
+                continue
+            full_rel = f"{subdir}/{raw_rel}" if subdir and not raw_rel.startswith(f"{subdir}/") else raw_rel
+            diff_text = str(raw_diffs.get(raw_rel) or raw_diffs.get(full_rel) or "")
+            file_entries[full_rel] = {
+                "path": full_rel,
+                "status": str(cf.get("status") or "modified"),
+                "sha256": str(cf.get("sha256") or ""),
+                "node_key": n.node_key,
+                "node_name": n.name,
+                "attempt": int(n.attempt),
+                "unified_diff": diff_text,
+            }
+
+    # Fallback: if workspace has files not yet listed in changed_files, include them safely
+    ws_base = Path(os.path.realpath(os.path.abspath(run.workspace_dir)))
+    if not file_entries and ws_base.is_dir():
+        for cur, dirs, files in os.walk(ws_base):
+            dirs[:] = sorted(d for d in dirs if d not in _ARTIFACT_EXCLUDE_DIRS)
+            for fname in sorted(files):
+                fpath = Path(cur) / fname
+                if fpath.is_symlink():
+                    continue
+                rel = fpath.relative_to(ws_base).as_posix()
+                file_entries[rel] = {
+                    "path": rel,
+                    "status": "added",
+                    "sha256": "",
+                    "node_key": "",
+                    "node_name": "",
+                    "attempt": 0,
+                    "unified_diff": "",
+                }
+
+    out_files: list[dict[str, Any]] = []
+    for rel_path in sorted(file_entries.keys()):
+        meta = file_entries[rel_path]
+        content, size_bytes, truncated = (
+            (None, 0, False)
+            if meta["status"] == "deleted"
+            else _safe_read_workspace_file(run.workspace_dir, rel_path)
+        )
+        diff_lines = _parse_unified_diff(meta["unified_diff"]) if meta["unified_diff"] else []
+        if not diff_lines and content is not None:
+            line_type = "add" if meta["status"] == "added" else "ctx"
+            diff_lines = [
+                {
+                    "type": line_type,
+                    "old_line": None if line_type == "add" else idx + 1,
+                    "new_line": idx + 1,
+                    "text": line,
+                }
+                for idx, line in enumerate(content.splitlines())
+            ]
+        matched_findings = list(findings_by_path.get(rel_path) or [])
+        if not matched_findings:
+            matched_findings = list(findings_by_base.get(os.path.basename(rel_path)) or [])
+
+        out_files.append(
+            {
+                "path": rel_path,
+                "status": meta["status"],
+                "sha256": meta["sha256"],
+                "node_key": meta["node_key"],
+                "node_name": meta["node_name"],
+                "attempt": meta["attempt"],
+                "size_bytes": size_bytes,
+                "truncated": truncated,
+                "content": content,
+                "diff_lines": diff_lines,
+                "findings": matched_findings,
+            }
+        )
+
+    return {
+        "run_id": run.id,
+        "workspace_dir": run.workspace_dir,
+        "files": out_files,
     }
 
 

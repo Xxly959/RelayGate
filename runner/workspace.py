@@ -1,6 +1,7 @@
 """Workspace path confinement and SHA-256 snapshot/diff utilities."""
 from __future__ import annotations
 
+import difflib
 import hashlib
 import os
 from pathlib import Path
@@ -72,6 +73,92 @@ def diff_snapshots(before: dict[str, str], after: dict[str, str]) -> list[dict[s
         elif b_hash != a_hash and a_hash is not None:
             changes.append({"path": path, "status": "modified", "sha256": a_hash})
     return changes
+
+
+def _read_utf8_text(path: Path, max_bytes: int = 65536) -> str | None:
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        raw = path.read_bytes()
+        if b"\x00" in raw[:4096]:
+            return None
+        if len(raw) > max_bytes:
+            raw = raw[:max_bytes]
+        return raw.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def snapshot_text_contents(
+    root: str,
+    *,
+    max_file_bytes: int = 65536,
+    max_total_bytes: int = 512 * 1024,
+) -> dict[str, str]:
+    """Capture pre-execution UTF-8 text snapshots for unified diff generation."""
+    base = Path(os.path.realpath(os.path.abspath(root)))
+    if not base.is_dir():
+        return {}
+    out: dict[str, str] = {}
+    used = 0
+    for cur, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d not in _EXCLUDE_DIRS)
+        cur_path = Path(cur)
+        for fname in sorted(files):
+            fpath = cur_path / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                size = fpath.stat().st_size
+            except OSError:
+                continue
+            if size > max_file_bytes or used + size > max_total_bytes:
+                continue
+            text = _read_utf8_text(fpath, max_bytes=max_file_bytes)
+            if text is not None:
+                rel = fpath.relative_to(base).as_posix()
+                out[rel] = text
+                used += size
+    return out
+
+
+def build_unified_diffs(
+    before_texts: dict[str, str],
+    after_root: str,
+    changes: list[dict[str, Any]],
+    *,
+    max_file_bytes: int = 65536,
+) -> dict[str, str]:
+    """Build compact unified diffs for added/modified/deleted text files."""
+    base = Path(os.path.realpath(os.path.abspath(after_root)))
+    diffs: dict[str, str] = {}
+    for ch in changes:
+        rel = str(ch.get("path") or "").strip()
+        status = str(ch.get("status") or "modified")
+        if not rel:
+            continue
+        old_text = before_texts.get(rel, "")
+        if status == "deleted":
+            new_text = ""
+        else:
+            try:
+                resolved = Path(safe_workspace_path(str(base), rel))
+            except WorkspaceEscapeError:
+                continue
+            loaded = _read_utf8_text(resolved, max_bytes=max_file_bytes)
+            if loaded is None:
+                continue
+            new_text = loaded
+        old_lines = old_text.splitlines(keepends=True)
+        new_lines = new_text.splitlines(keepends=True)
+        from_label = "/dev/null" if status == "added" else f"a/{rel}"
+        to_label = "/dev/null" if status == "deleted" else f"b/{rel}"
+        diff_str = "".join(
+            difflib.unified_diff(old_lines, new_lines, fromfile=from_label, tofile=to_label, n=3)
+        )
+        if diff_str:
+            diffs[rel] = diff_str
+    return diffs
 
 
 def snapshot_declared_artifacts(workdir: str, declared: list[str]) -> dict[str, str]:

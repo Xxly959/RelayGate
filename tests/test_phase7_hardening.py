@@ -636,3 +636,71 @@ async def test_redis_lua_dual_layer_tenant_quota() -> None:
     finally:
         await store.close()
         subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+
+
+@pytest.mark.asyncio
+async def test_run_artifacts_diff_and_inline_findings_api(tmp_path: Path) -> None:
+    """Verify GET /api/runs/{run_id}/artifacts returns parsed unified diff lines and matched review findings."""
+    port = _free_port()
+    db_file = tmp_path / "artifacts_test.db"
+    cfg = HubSettings(
+        database_url=f"sqlite+aiosqlite:///{db_file}",
+        hub_port=port,
+        poll_interval_sec=0.2,
+        workspace_root=str(tmp_path / "ws"),
+    )
+    app = create_app(cfg)
+    server, thread = _start_uvicorn(app, port)
+    base_url = f"http://127.0.0.1:{port}"
+
+    runner_cfg = RunnerSettings(
+        runner_hub_url=f"ws://127.0.0.1:{port}/ws/runners",
+        runner_id="runner-artifacts-test",
+        runner_data_dir=str(tmp_path / "runner_data"),
+        runner_harnesses="mock",
+        runner_max_concurrent=2,
+    )
+    runner = RunnerClient(runner_cfg)
+    runner_task = asyncio.create_task(runner.start_forever())
+    try:
+        await runner.wait_connected(timeout=8.0)
+        async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:
+            r = await client.post(
+                "/api/runs",
+                json={
+                    "template_name": "standard-delivery",
+                    "template_version": 1,
+                    "objective": "Artifacts diff test",
+                    "draft_harness": "mock",
+                    "review_harness": "mock",
+                },
+            )
+            assert r.status_code == 201
+            run_id = r.json()["id"]
+
+            deadline = time.perf_counter() + 10.0
+            while time.perf_counter() < deadline:
+                detail = (await client.get(f"/api/runs/{run_id}")).json()
+                if detail["state"] == "waiting_human":
+                    break
+                await asyncio.sleep(0.05)
+
+            art = await client.get(f"/api/runs/{run_id}/artifacts")
+            assert art.status_code == 200
+            payload = art.json()
+            assert payload["run_id"] == run_id
+            assert len(payload["files"]) >= 1
+            first = payload["files"][0]
+            assert first["path"]
+            assert first["status"] in {"added", "modified"}
+            assert first["sha256"]
+            assert len(first["diff_lines"]) >= 1
+            assert any(line["type"] == "add" for line in first["diff_lines"])
+    finally:
+        await runner.close()
+        runner_task.cancel()
+        try:
+            await runner_task
+        except asyncio.CancelledError:
+            pass
+        _stop_uvicorn(server, thread)

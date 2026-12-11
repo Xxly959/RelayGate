@@ -16,7 +16,12 @@ from .backend import build_execution_backend
 from .config import RunnerSettings
 from .logging_utils import configure_logging
 from .verify import run_verify_node
-from .workspace import diff_snapshots, snapshot_workspace
+from .workspace import (
+    build_unified_diffs,
+    diff_snapshots,
+    snapshot_text_contents,
+    snapshot_workspace,
+)
 
 
 def build_agent_prompt(base_prompt: str, handoff: dict[str, Any]) -> str:
@@ -154,6 +159,7 @@ async def execute_dispatch_node(
         )
 
     before_snap = snapshot_workspace(ctx.workdir)
+    before_texts = snapshot_text_contents(ctx.workdir) if node_type == "agent" else {}
     adapter = factory(harness)
 
     async def _watch_abort() -> None:
@@ -201,4 +207,5 @@ async def execute_dispatch_node(
     output = await adapter.handoff(ctx)
     if node_type == "agent":
         output["changed_files"] = changes
+        output["file_diffs"] = build_unified_diffs(before_texts, ctx.workdir, changes)
     return "succeeded", output, ""
