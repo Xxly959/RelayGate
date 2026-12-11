@@ -1,21 +1,32 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  clearAuthToken,
   connectRunEventStream,
   createRun,
+  fetchAuthMe,
   fetchRun,
+  fetchRunArtifacts,
   fetchRunners,
   fetchRuns,
+  fetchRunUsage,
   fetchTemplates,
   loadStoredEventCursor,
+  loginAuth,
   postNodeAction,
+  saveAuthToken,
 } from "./api";
+import { AuthModal } from "./components/AuthModal";
+import type { DiffFocusTarget } from "./components/DiffViewer";
 import { EvidencePanel } from "./components/EvidencePanel";
 import { RunSidebar } from "./components/RunSidebar";
-import { StreamPane } from "./components/StreamPane";
+import { StreamPane, type CenterTab } from "./components/StreamPane";
 import type {
+  AuthMeResponse,
   CreateRunPayload,
+  RunArtifactsResponse,
   RunEventFrame,
   RunnerInfo,
+  RunUsageResponse,
   WorkflowRun,
   WorkflowTemplate,
 } from "./types";
@@ -38,6 +49,30 @@ export default function App() {
   );
   const [lastEventId, setLastEventId] = useState<number>(0);
 
+  // Full-stack console enhancements: DAG / Diff / Cost tabs + Auth state
+  const [activeTab, setActiveTab] = useState<CenterTab>("dag");
+  const [usage, setUsage] = useState<RunUsageResponse | null>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [artifacts, setArtifacts] = useState<RunArtifactsResponse | null>(null);
+  const [artifactsLoading, setArtifactsLoading] = useState(false);
+  const [diffFocusTarget, setDiffFocusTarget] = useState<DiffFocusTarget | null>(null);
+
+  const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+
+  const refreshAuth = useCallback(async () => {
+    try {
+      const me = await fetchAuthMe();
+      setAuthMe(me);
+      setAuthRequired(false);
+    } catch (err) {
+      const status = (err as Error & { status?: number })?.status;
+      if (status === 401) {
+        setAuthRequired(true);
+      }
+    }
+  }, []);
+
   const clearStaleRun = useCallback((staleId: string) => {
     try {
       sessionStorage.removeItem("rg_selected_run");
@@ -50,10 +85,13 @@ export default function App() {
     setSelectedRun(null);
     setEvents([]);
     setLastEventId(0);
+    setUsage(null);
+    setArtifacts(null);
     setSseStatus("closed");
   }, []);
 
   const refreshLists = useCallback(async () => {
+    if (authRequired) return;
     try {
       const [tpls, runList, runnerList] = await Promise.all([
         fetchTemplates(),
@@ -68,36 +106,73 @@ export default function App() {
       } else if (!selectedRunId && runList.length > 0) {
         setSelectedRunId(runList[0].id);
       }
-    } catch {
-      // keep polling silently
+    } catch (err) {
+      const status = (err as Error & { status?: number })?.status;
+      if (status === 401) {
+        setAuthRequired(true);
+      }
     }
-  }, [selectedRunId, clearStaleRun]);
+  }, [selectedRunId, clearStaleRun, authRequired]);
 
-  const refreshSelectedRun = useCallback(async (runId: string) => {
+  const refreshRunExtras = useCallback(async (runId: string) => {
     if (!runId) {
-      setSelectedRun(null);
+      setUsage(null);
+      setArtifacts(null);
       return;
     }
+    setUsageLoading(true);
+    setArtifactsLoading(true);
     try {
-      const detail = await fetchRun(runId);
-      setSelectedRun(detail);
-      setRuns((prev) => prev.map((r) => (r.id === detail.id ? detail : r)));
-    } catch {
-      // ignore transient error
+      const [u, a] = await Promise.all([
+        fetchRunUsage(runId).catch(() => null),
+        fetchRunArtifacts(runId).catch(() => null),
+      ]);
+      setUsage(u);
+      setArtifacts(a);
+    } finally {
+      setUsageLoading(false);
+      setArtifactsLoading(false);
     }
   }, []);
 
+  const refreshSelectedRun = useCallback(
+    async (runId: string) => {
+      if (!runId) {
+        setSelectedRun(null);
+        return;
+      }
+      try {
+        const detail = await fetchRun(runId);
+        setSelectedRun(detail);
+        setRuns((prev) => prev.map((r) => (r.id === detail.id ? detail : r)));
+        void refreshRunExtras(runId);
+      } catch {
+        // ignore transient error
+      }
+    },
+    [refreshRunExtras]
+  );
+
   useEffect(() => {
+    void refreshAuth();
+  }, [refreshAuth]);
+
+  useEffect(() => {
+    if (authRequired) return;
     void refreshLists();
     const timer = setInterval(() => void refreshLists(), 2500);
     return () => clearInterval(timer);
-  }, [refreshLists]);
+  }, [refreshLists, authRequired]);
 
   useEffect(() => {
-    if (!selectedRunId) {
-      setSelectedRun(null);
-      setEvents([]);
-      setLastEventId(0);
+    if (!selectedRunId || authRequired) {
+      if (!selectedRunId) {
+        setSelectedRun(null);
+        setEvents([]);
+        setLastEventId(0);
+        setUsage(null);
+        setArtifacts(null);
+      }
       setSseStatus("closed");
       return;
     }
@@ -146,7 +221,21 @@ export default function App() {
     );
 
     return () => ctrl.abort();
-  }, [selectedRunId, refreshSelectedRun, clearStaleRun]);
+  }, [selectedRunId, refreshSelectedRun, clearStaleRun, authRequired]);
+
+  const handleLogin = async (username: string, password: string) => {
+    const res = await loginAuth(username, password);
+    saveAuthToken(res.access_token);
+    setAuthRequired(false);
+    await refreshAuth();
+    await refreshLists();
+  };
+
+  const handleLogout = () => {
+    clearAuthToken();
+    setAuthMe(null);
+    setAuthRequired(true);
+  };
 
   const handleCreateRun = async (payload: CreateRunPayload) => {
     const created = await createRun(payload);
@@ -179,10 +268,29 @@ export default function App() {
     await refreshLists();
   };
 
+  const handleJumpToFinding = useCallback((file: string, line?: number | null) => {
+    setActiveTab("diff");
+    setDiffFocusTarget({ file, line: line ?? null, nonce: Date.now() });
+  }, []);
+
+  const selectedTemplate = useMemo(() => {
+    if (!selectedRun) return null;
+    return (
+      templates.find((t) => t.id === selectedRun.template_id) ||
+      templates.find(
+        (t) =>
+          t.name === selectedRun.template_name && t.version === selectedRun.template_version
+      ) ||
+      null
+    );
+  }, [selectedRun, templates]);
+
   const onlineCount = runners.filter((r) => r.online).length;
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#f6f8fb] text-slate-900">
+      {authRequired && <AuthModal onLogin={handleLogin} />}
+
       <header className="flex h-13 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-5 py-2.5">
         <div className="flex items-center gap-3">
           <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-xs font-bold text-white shadow-sm">
@@ -194,6 +302,21 @@ export default function App() {
           </div>
         </div>
         <div className="flex items-center gap-3 text-xs">
+          {authMe?.auth_enabled && authMe.authenticated && (
+            <div className="flex items-center gap-2 rounded-full border border-indigo-200 bg-indigo-50/70 px-3 py-1 text-[11px] text-indigo-800">
+              <span className="font-semibold">{authMe.username}</span>
+              <span className="mono text-[10px] text-indigo-600">
+                {authMe.role} · {authMe.tenant_id}
+              </span>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="ml-1 rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:text-rose-600"
+              >
+                退出
+              </button>
+            </div>
+          )}
           <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-3 py-1 font-medium text-slate-700">
             <span className={`h-2 w-2 rounded-full ${onlineCount > 0 ? "bg-emerald-500" : "bg-slate-400"}`} />
             在线执行机：{onlineCount}
@@ -205,9 +328,39 @@ export default function App() {
       </header>
 
       <div className="grid min-h-0 flex-1 grid-cols-[316px_1fr_360px] overflow-hidden">
-        <RunSidebar templates={templates} runs={runs} selectedRunId={selectedRunId} onSelectRun={setSelectedRunId} onCreateRun={handleCreateRun} />
-        <StreamPane run={selectedRun} events={events} sseStatus={sseStatus} lastEventId={lastEventId} onUnknownAction={handleUnknownAction} />
-        <EvidencePanel run={selectedRun} runners={runners} onApprove={handleApprove} onReject={handleReject} onUnknownAction={handleUnknownAction} />
+        <RunSidebar
+          templates={templates}
+          runs={runs}
+          selectedRunId={selectedRunId}
+          onSelectRun={setSelectedRunId}
+          onCreateRun={handleCreateRun}
+        />
+        <StreamPane
+          run={selectedRun}
+          template={selectedTemplate}
+          events={events}
+          sseStatus={sseStatus}
+          lastEventId={lastEventId}
+          activeTab={activeTab}
+          onTabChange={setActiveTab}
+          usage={usage}
+          usageLoading={usageLoading}
+          onRefreshUsage={() => void (selectedRunId && refreshRunExtras(selectedRunId))}
+          artifacts={artifacts}
+          artifactsLoading={artifactsLoading}
+          onRefreshArtifacts={() => void (selectedRunId && refreshRunExtras(selectedRunId))}
+          diffFocusTarget={diffFocusTarget}
+          authMe={authMe}
+          onUnknownAction={handleUnknownAction}
+        />
+        <EvidencePanel
+          run={selectedRun}
+          runners={runners}
+          onApprove={handleApprove}
+          onReject={handleReject}
+          onUnknownAction={handleUnknownAction}
+          onJumpToFinding={handleJumpToFinding}
+        />
       </div>
     </div>
   );

@@ -14,6 +14,7 @@ interface EvidencePanelProps {
   onApprove: (nodeKey: string, reason: string) => Promise<void>;
   onReject: (nodeKey: string, reason: string) => Promise<void>;
   onUnknownAction: (nodeKey: string, action: "redispatch" | "mark-failed" | "cancel") => Promise<void>;
+  onJumpToFinding?: (file: string, line?: number | null) => void;
 }
 
 export const EvidencePanel: React.FC<EvidencePanelProps> = ({
@@ -22,6 +23,7 @@ export const EvidencePanel: React.FC<EvidencePanelProps> = ({
   onApprove,
   onReject,
   onUnknownAction,
+  onJumpToFinding,
 }) => {
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -81,7 +83,18 @@ export const EvidencePanel: React.FC<EvidencePanelProps> = ({
                         <div key={idx} className="rounded-lg border border-rose-200 bg-rose-50/70 p-2.5">
                           <div className="flex items-center justify-between text-[11px]">
                             <span className="rounded bg-rose-100 px-1.5 py-0.5 font-semibold text-rose-700">{SEVERITY_ZH[f.severity] || f.severity}</span>
-                            <span className="mono text-slate-600">{f.file}{f.line ? `:${f.line}` : ""}</span>
+                            {f.file && onJumpToFinding ? (
+                              <button
+                                type="button"
+                                onClick={() => onJumpToFinding(f.file, f.line)}
+                                title="点击跳转到代码 Diff 对应行"
+                                className="mono rounded bg-white/80 px-1.5 py-0.5 text-indigo-700 underline decoration-indigo-300 hover:bg-indigo-50"
+                              >
+                                {f.file}{f.line ? `:${f.line}` : ""} ↗
+                              </button>
+                            ) : (
+                              <span className="mono text-slate-600">{f.file}{f.line ? `:${f.line}` : ""}</span>
+                            )}
                           </div>
                           <div className="mt-1.5 text-slate-800">{f.message}</div>
                           {f.evidence_ref && (

@@ -64,7 +64,7 @@ flowchart TB
 
 - `hub/`：控制面（FastAPI、双驱动 SQLAlchemy、DAG 引擎、EventBus、ProxyTokenStore、Model Proxy、WS Hub、可观测性）
 - `runner/`：独立执行面（JSONL Spool WAL、WS 客户端、ExecutionBackend、VerifyExecutor、ACP 桥接与进程组回收、`MockHarnessAdapter` / `PiAdapter` / `DeepSeekAcpAdapter`）
-- `web/`：极薄单页控制台（Vite + React + TypeScript + Tailwind，`fetch + ReadableStream` SSE 续传）
+- `web/`：单页控制台（Vite + React + TypeScript + Tailwind，`fetch + ReadableStream` SSE 续传、交互式拓扑分层 DAG 实时状态图与返工回退动画、Unified Diff 查看器与行级 Review 证据定位、Token/租户预算成本面板及可选 JWT 登录）
 - `tests/`：分阶段单元测试、适配器隔离测试、端到端冒烟测试、5 个自动化故障演练与 Phase 7 加固测试（并发幂等、增量 ack、事件驱动调度、JWT RBAC 与 Redis Lua 双层租户配额）
 - `docs/ARCHITECTURE.md`：架构图、表结构、`HandoffContext` Schema、WS/SSE 协议与状态机说明
 - `docs/benchmarks/`：可复现的真实 MySQL 8.4 + Redis 7 + 双 Hub 基准报告与原始日志（见 [docs/benchmarks/README.md](docs/benchmarks/README.md)）

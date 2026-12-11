@@ -1,10 +1,60 @@
 import type {
+  AuthMeResponse,
   CreateRunPayload,
+  LoginResponse,
+  RunArtifactsResponse,
   RunEventFrame,
   RunnerInfo,
+  RunUsageResponse,
   WorkflowRun,
   WorkflowTemplate,
 } from "./types";
+
+const AUTH_TOKEN_KEY = "rg_access_token";
+
+export function loadAuthToken(): string {
+  try {
+    return sessionStorage.getItem(AUTH_TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function saveAuthToken(token: string): void {
+  try {
+    if (token) {
+      sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+    } else {
+      sessionStorage.removeItem(AUTH_TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearAuthToken(): void {
+  saveAuthToken("");
+}
+
+function withAuthHeaders(headers?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (headers) {
+    if (headers instanceof Headers) {
+      headers.forEach((v, k) => {
+        out[k] = v;
+      });
+    } else if (Array.isArray(headers)) {
+      for (const [k, v] of headers) out[k] = v;
+    } else {
+      Object.assign(out, headers);
+    }
+  }
+  const tok = loadAuthToken();
+  if (tok && !out.Authorization) {
+    out.Authorization = `Bearer ${tok}`;
+  }
+  return out;
+}
 
 function newIdempotencyKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -14,7 +64,10 @@ function newIdempotencyKey(): string {
 }
 
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, init);
+  const resp = await fetch(url, {
+    ...init,
+    headers: withAuthHeaders(init?.headers),
+  });
   if (!resp.ok) {
     let msg = `${resp.status} ${resp.statusText}`;
     try {
@@ -25,9 +78,31 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore parse failure
     }
-    throw new Error(msg);
+    const errObj = new Error(msg) as Error & { status?: number };
+    errObj.status = resp.status;
+    throw errObj;
   }
   return (await resp.json()) as T;
+}
+
+export async function fetchAuthMe(): Promise<AuthMeResponse> {
+  return apiJson<AuthMeResponse>("/api/auth/me");
+}
+
+export async function loginAuth(username: string, password: string): Promise<LoginResponse> {
+  return apiJson<LoginResponse>("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+export async function fetchRunUsage(runId: string): Promise<RunUsageResponse> {
+  return apiJson<RunUsageResponse>(`/api/runs/${encodeURIComponent(runId)}/usage`);
+}
+
+export async function fetchRunArtifacts(runId: string): Promise<RunArtifactsResponse> {
+  return apiJson<RunArtifactsResponse>(`/api/runs/${encodeURIComponent(runId)}/artifacts`);
 }
 
 export async function fetchTemplates(): Promise<WorkflowTemplate[]> {
@@ -133,7 +208,7 @@ export function connectRunEventStream(
     while (!signal.aborted) {
       handlers.onStatusChange(attempt === 0 ? "connecting" : "reconnecting");
       try {
-        const headers: Record<string, string> = { Accept: "text/event-stream" };
+        const headers: Record<string, string> = withAuthHeaders({ Accept: "text/event-stream" });
         if (cursor > 0) headers["Last-Event-ID"] = String(cursor);
         const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/events`, {
           method: "GET",

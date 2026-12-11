@@ -7,6 +7,9 @@ export interface TemplateNodeSpec {
   depends_on: string[];
   workdir_subdir: string;
   harness?: string | null;
+  rework_target?: string | null;
+  max_tokens?: number;
+  max_requests?: number;
 }
 
 export interface WorkflowTemplate {
@@ -77,6 +80,7 @@ export interface NodeRun {
 
 export interface WorkflowRun {
   id: string;
+  tenant_id?: string;
   template_id: string;
   template_name: string;
   template_version: number;
@@ -168,3 +172,92 @@ export const SEVERITY_ZH: Record<string, string> = {
   minor: "次要",
   info: "提示",
 };
+
+export interface NodeUsageItem {
+  node_id: string;
+  node_key: string;
+  node_type: string;
+  harness: string;
+  used_tokens: number;
+  estimated_tokens: number;
+  used_requests: number;
+  max_tokens: number;
+  max_requests: number;
+  dispatches: number;
+}
+
+export interface RunUsageResponse {
+  run_id: string;
+  tenant_id: string;
+  total_tokens: number;
+  total_estimated_tokens: number;
+  total_requests: number;
+  nodes: NodeUsageItem[];
+}
+
+export interface DiffLineItem {
+  type: "hunk" | "add" | "del" | "ctx";
+  old_line: number | null;
+  new_line: number | null;
+  text: string;
+}
+
+export interface ArtifactFinding {
+  reviewer_node: string;
+  reviewer_name: string;
+  severity: "critical" | "major" | "minor" | "info" | string;
+  file: string;
+  line?: number | null;
+  message: string;
+  evidence_ref?: EvidenceRef | null;
+}
+
+export interface ArtifactFileItem {
+  path: string;
+  status: "added" | "modified" | "deleted" | string;
+  sha256: string;
+  node_key: string;
+  node_name: string;
+  attempt: number;
+  size_bytes: number;
+  truncated: boolean;
+  content: string | null;
+  diff_lines: DiffLineItem[];
+  findings: ArtifactFinding[];
+}
+
+export interface RunArtifactsResponse {
+  run_id: string;
+  workspace_dir: string;
+  files: ArtifactFileItem[];
+}
+
+export interface TenantQuotaInfo {
+  tenant_id: string;
+  name: string;
+  max_tokens: number;
+  max_requests: number;
+  used_tokens: number;
+  used_requests: number;
+  enabled: boolean;
+}
+
+export interface AuthMeResponse {
+  auth_enabled: boolean;
+  username: string;
+  role: string;
+  tenant_id: string;
+  authenticated: boolean;
+  tenant_quota: TenantQuotaInfo | null;
+}
+
+export interface LoginResponse {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  user: {
+    username: string;
+    role: string;
+    tenant_id: string;
+  };
+}
