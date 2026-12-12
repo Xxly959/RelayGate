@@ -23,7 +23,51 @@ jobs:
         run: |
           pytest -v \
             --ignore=tests/test_phase6_real_env.py \
-            -k "not test_drill_5_mysql8_redis7 and not test_redis_lua_dual_layer_tenant_quota"
+            -k "not mysql8_redis7 and not test_redis_lua_dual_layer_tenant_quota"
+
+  mysql-redis-integration:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root_test_pass
+          MYSQL_DATABASE: relaygate
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot_test_pass"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run real MySQL 8.4 + Redis 7 fault drills & quota regressions
+        env:
+          RELAYGATE_TEST_MYSQL_URL: mysql+asyncmy://root:root_test_pass@127.0.0.1:3306/relaygate
+          RELAYGATE_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+        run: |
+          pytest -v \
+            tests/test_phase5_fault_drills.py \
+            tests/test_reliability_regressions.py \
+            tests/test_phase7_hardening.py \
+            -k "mysql8_redis7 or test_redis_lua_dual_layer_tenant_quota"
 
   web-build:
     runs-on: ubuntu-latest

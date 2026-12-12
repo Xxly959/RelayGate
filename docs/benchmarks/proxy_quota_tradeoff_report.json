@@ -1,0 +1,280 @@
+{
+  "generated_at_utc": "2026-12-11T11:45:10.649885+00:00",
+  "infra": {
+    "db": "mysql:8.4 (Docker)",
+    "redis": "redis:7-alpine (Docker)",
+    "hubs": "2x FastAPI/uvicorn (quota-hub-1, quota-hub-2)",
+    "upstream": "local FastAPI counted mock SSE upstream"
+  },
+  "experiment_p1_quota_anti_oversell": {
+    "p1a_tenant_quota_dual_hub": {
+      "concurrency": 50,
+      "total_requests": 200,
+      "dual_hub_split": "100 hub-1 + 100 hub-2",
+      "valid_tokens_count": 10,
+      "tenant_max_requests": 100,
+      "dispatch_max_requests_each": 50,
+      "status_counts": {
+        "200": 100,
+        "401": 55,
+        "403": 45
+      },
+      "reject_error_codes": {
+        "TENANT_QUOTA_EXCEEDED": 45,
+        "TOKEN_REVOKED": 55
+      },
+      "upstream_hits": 100,
+      "oversell_count": 0,
+      "redis_tenant_usage": {
+        "max_tokens": 10000000,
+        "max_requests": 100,
+        "used_tokens": 2000,
+        "used_requests": 100,
+        "enabled": true
+      },
+      "db_tenant_used_requests": 100,
+      "db_tenant_used_tokens": 2000,
+      "wall_ms": 823.22,
+      "valid_200_latency_ms": {
+        "count": 100,
+        "min": 150.314,
+        "p50": 242.377,
+        "p95": 426.922,
+        "max": 450.909,
+        "mean": 266.601
+      },
+      "rejected_latency_ms": {
+        "count": 100,
+        "min": 9.345,
+        "p50": 109.683,
+        "p95": 224.264,
+        "max": 254.562,
+        "mean": 118.572
+      }
+    },
+    "p1b_dispatch_budget_dual_hub": {
+      "concurrency": 40,
+      "total_requests": 40,
+      "dual_hub_split": "20 hub-1 + 20 hub-2",
+      "dispatch_max_requests": 20,
+      "status_counts": {
+        "200": 20,
+        "403": 20
+      },
+      "reject_error_codes": {
+        "BUDGET_EXCEEDED": 20
+      },
+      "upstream_hits": 20,
+      "oversell_count": 0,
+      "wall_ms": 161.71,
+      "valid_200_latency_ms": {
+        "count": 20,
+        "min": 111.776,
+        "p50": 124.612,
+        "p95": 131.84,
+        "max": 132.138,
+        "mean": 123.638
+      }
+    }
+  },
+  "experiment_p2_chunk_check_tradeoff": {
+    "methodology": {
+      "overhead_trials": 20,
+      "overhead_chunks": 200,
+      "stoploss_trials": 15,
+      "stoploss_chunks": 200,
+      "stoploss_chunk_interval_ms": 20.0,
+      "revoke_trigger_chunks_swept": "11..25"
+    },
+    "policies": {
+      "every_1_chunk": {
+        "overhead_0ms_delay": {
+          "trials": 20,
+          "chunks_per_stream": 200,
+          "stream_duration_ms": {
+            "count": 20,
+            "min": 59.112,
+            "p50": 61.628,
+            "p95": 71.363,
+            "max": 75.313,
+            "mean": 62.963
+          },
+          "ms_per_chunk": 0.3148,
+          "redis_lua_calls_per_stream_mean": 201.0,
+          "overhead_vs_no_check_ms_per_chunk": 0.2488
+        },
+        "stop_loss_20ms_chunk": {
+          "trials": 15,
+          "total_chunks": 200,
+          "revoke_trigger_chunks_swept": "11..25",
+          "chunks_leaked_after_revoke": {
+            "count": 15,
+            "min": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0,
+            "mean": 0.0
+          },
+          "total_chunks_received": {
+            "count": 15,
+            "min": 11.0,
+            "p50": 18.0,
+            "p95": 24.3,
+            "max": 25.0,
+            "mean": 18.0
+          },
+          "stop_latency_ms": {
+            "count": 15,
+            "min": 2.476,
+            "p50": 10.897,
+            "p95": 14.215,
+            "max": 16.24,
+            "mean": 10.521
+          },
+          "remaining_chunks_saved_pct": 100.0
+        }
+      },
+      "every_10_chunks": {
+        "overhead_0ms_delay": {
+          "trials": 20,
+          "chunks_per_stream": 200,
+          "stream_duration_ms": {
+            "count": 20,
+            "min": 16.236,
+            "p50": 17.218,
+            "p95": 19.714,
+            "max": 21.403,
+            "mean": 17.558
+          },
+          "ms_per_chunk": 0.0878,
+          "redis_lua_calls_per_stream_mean": 21.0,
+          "overhead_vs_no_check_ms_per_chunk": 0.0218
+        },
+        "stop_loss_20ms_chunk": {
+          "trials": 15,
+          "total_chunks": 200,
+          "revoke_trigger_chunks_swept": "11..25",
+          "chunks_leaked_after_revoke": {
+            "count": 15,
+            "min": 0.0,
+            "p50": 5.0,
+            "p95": 9.0,
+            "max": 9.0,
+            "mean": 5.133
+          },
+          "total_chunks_received": {
+            "count": 15,
+            "min": 20.0,
+            "p50": 20.0,
+            "p95": 30.0,
+            "max": 30.0,
+            "mean": 23.333
+          },
+          "stop_latency_ms": {
+            "count": 15,
+            "min": 10.416,
+            "p50": 135.588,
+            "p95": 206.284,
+            "max": 208.926,
+            "mean": 125.193
+          },
+          "remaining_chunks_saved_pct": 97.18
+        }
+      },
+      "every_100ms": {
+        "overhead_0ms_delay": {
+          "trials": 20,
+          "chunks_per_stream": 200,
+          "stream_duration_ms": {
+            "count": 20,
+            "min": 11.666,
+            "p50": 12.563,
+            "p95": 15.44,
+            "max": 17.606,
+            "mean": 12.987
+          },
+          "ms_per_chunk": 0.0649,
+          "redis_lua_calls_per_stream_mean": 1.0,
+          "overhead_vs_no_check_ms_per_chunk": -0.0011
+        },
+        "stop_loss_20ms_chunk": {
+          "trials": 15,
+          "total_chunks": 200,
+          "revoke_trigger_chunks_swept": "11..25",
+          "chunks_leaked_after_revoke": {
+            "count": 15,
+            "min": 0.0,
+            "p50": 1.0,
+            "p95": 4.0,
+            "max": 4.0,
+            "mean": 1.8
+          },
+          "total_chunks_received": {
+            "count": 15,
+            "min": 15.0,
+            "p50": 20.0,
+            "p95": 25.0,
+            "max": 25.0,
+            "mean": 20.0
+          },
+          "stop_latency_ms": {
+            "count": 15,
+            "min": 7.762,
+            "p50": 48.367,
+            "p95": 97.482,
+            "max": 98.444,
+            "mean": 52.69
+          },
+          "remaining_chunks_saved_pct": 99.02
+        }
+      },
+      "no_mid_stream_check": {
+        "overhead_0ms_delay": {
+          "trials": 20,
+          "chunks_per_stream": 200,
+          "stream_duration_ms": {
+            "count": 20,
+            "min": 11.584,
+            "p50": 12.191,
+            "p95": 16.362,
+            "max": 18.899,
+            "mean": 13.202
+          },
+          "ms_per_chunk": 0.066,
+          "redis_lua_calls_per_stream_mean": 0.0,
+          "overhead_vs_no_check_ms_per_chunk": 0.0
+        },
+        "stop_loss_20ms_chunk": {
+          "trials": 15,
+          "total_chunks": 200,
+          "revoke_trigger_chunks_swept": "11..25",
+          "chunks_leaked_after_revoke": {
+            "count": 15,
+            "min": 174.0,
+            "p50": 181.0,
+            "p95": 188.0,
+            "max": 188.0,
+            "mean": 181.533
+          },
+          "total_chunks_received": {
+            "count": 15,
+            "min": 200.0,
+            "p50": 200.0,
+            "p95": 200.0,
+            "max": 200.0,
+            "mean": 200.0
+          },
+          "stop_latency_ms": {
+            "count": 15,
+            "min": 3658.221,
+            "p50": 3822.753,
+            "p95": 3950.557,
+            "max": 3955.262,
+            "mean": 3817.617
+          },
+          "remaining_chunks_saved_pct": 0.0
+        }
+      }
+    }
+  }
+}

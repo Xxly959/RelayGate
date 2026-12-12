@@ -150,6 +150,8 @@ class ClaimDecision(BaseModel):
     dispatch_id: str
     action: Literal["claim", "abort"]
     ack_seq: int = 0
+    result_acked: bool = False
+    result_outcome: str = ""
     reason: str = ""
 
 

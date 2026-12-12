@@ -10,11 +10,11 @@ from typing import Any, AsyncIterator
 import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from . import engine
 from .db import utcnow
-from .models import Dispatch, NodeRun, ProxyTokenAudit, TenantAccount, WorkflowRun
+from .models import Dispatch, NodeRun, ProxyTokenAudit, TenantAccount
 from .proxy_store import ProxyStoreUnavailableError, generate_proxy_token, hash_proxy_token
 
 proxy_router = APIRouter()
@@ -76,22 +76,33 @@ async def _record_usage_audit(
     delta_estimated: int,
     delta_requests: int = 1,
 ) -> None:
-    """Persist settled token/request deltas into DB audit tables for usage reporting."""
+    """Atomically increment settled token/request deltas in DB audit tables (avoids ORM lost updates)."""
+    d_tok = max(0, int(delta_tokens))
+    d_est = max(0, int(delta_estimated))
+    d_req = max(0, int(delta_requests))
     try:
         async with ctx.db.session() as session:
-            audit = await session.get(ProxyTokenAudit, token_hash)
-            if audit is not None:
-                audit.used_tokens = int(audit.used_tokens) + max(0, int(delta_tokens))
-                audit.estimated_tokens = int(audit.estimated_tokens) + max(0, int(delta_estimated))
-                audit.used_requests = int(audit.used_requests) + max(0, int(delta_requests))
+            await session.execute(
+                update(ProxyTokenAudit)
+                .where(ProxyTokenAudit.token_hash == token_hash)
+                .values(
+                    used_tokens=ProxyTokenAudit.used_tokens + d_tok,
+                    estimated_tokens=ProxyTokenAudit.estimated_tokens + d_est,
+                    used_requests=ProxyTokenAudit.used_requests + d_req,
+                )
+            )
             if tenant_id:
-                tenant = await session.get(TenantAccount, tenant_id)
-                if tenant is not None:
-                    tenant.used_tokens = int(tenant.used_tokens) + max(0, int(delta_tokens))
-                    tenant.used_requests = int(tenant.used_requests) + max(0, int(delta_requests))
+                await session.execute(
+                    update(TenantAccount)
+                    .where(TenantAccount.tenant_id == tenant_id)
+                    .values(
+                        used_tokens=TenantAccount.used_tokens + d_tok,
+                        used_requests=TenantAccount.used_requests + d_req,
+                    )
+                )
             await session.commit()
-    except Exception:
-        pass
+    except Exception as exc:
+        ctx.log.warning("Failed to persist proxy usage audit", extra={"err": str(exc)})
 
 
 async def revoke_dispatch_token(ctx: Any, dispatch_id: str, reason: str = "node_finished") -> None:
@@ -108,12 +119,15 @@ async def revoke_dispatch_token(ctx: Any, dispatch_id: str, reason: str = "node_
                 )
             ).all()
         )
+        dirty = False
         for row in rows:
-            row.revoked = True
-            row.revoke_reason = reason[:128]
-            row.revoked_at = row.revoked_at or now
+            if not row.revoked:
+                row.revoked = True
+                row.revoke_reason = reason[:128]
+                row.revoked_at = row.revoked_at or now
+                dirty = True
             token_hashes.append(row.token_hash)
-        if rows:
+        if dirty:
             await session.commit()
 
     if not token_hashes:
@@ -173,40 +187,71 @@ async def _abort_on_budget_exceeded(ctx: Any, dispatch_id: str, run_id: str, nod
         return
     now = utcnow()
     err_msg = "403 BUDGET_EXCEEDED: Node token/request budget exceeded"
-    async with ctx.db.session() as session:
-        dsp = await session.get(Dispatch, dispatch_id)
-        if dsp is not None:
-            dsp.abort_requested_at = dsp.abort_requested_at or now
-            dsp.state = "failed"
-            dsp.finished_at = dsp.finished_at or now
-            nr = await session.get(NodeRun, dsp.node_run_id)
-            if nr is not None and nr.fencing_token == dsp.fencing_token:
-                await engine.transition_node_cas(
-                    session,
-                    nr.id,
-                    dsp.fencing_token,
-                    ("running", "unknown"),
-                    {
-                        "state": "failed",
-                        "error": err_msg,
-                        "completed_at": now,
-                        "lease_expires_at": None,
-                    },
+    target_run_id = run_id
+    target_node_id = node_id
+    if not target_run_id or not target_node_id:
+        async with ctx.db.session() as lookup_session:
+            route = (
+                await lookup_session.execute(
+                    select(Dispatch.run_id, Dispatch.node_run_id).where(Dispatch.id == dispatch_id)
                 )
-            run = await session.get(WorkflowRun, dsp.run_id)
-            if run is not None and run.state not in engine.TERMINAL_RUN_STATES:
-                run.state = "failed"
-                run.error = err_msg
-                run.completed_at = now
-                run.updated_at = now
+            ).first()
+            if route is not None:
+                target_run_id = target_run_id or str(route[0])
+                target_node_id = target_node_id or str(route[1])
+
+    # Strict Lock Order: WorkflowRun (L1) -> NodeRun (L2) -> Dispatch (L3)
+    async with ctx.db.session() as session:
+        run = await engine._lock_run_for_update(session, target_run_id) if target_run_id else None
+        nodes = await engine._lock_run_nodes_for_update(session, run.id) if run is not None else []
+        nr = next((n for n in nodes if n.id == target_node_id), None)
+        active_ids = [n.active_dispatch_id for n in nodes if n.active_dispatch_id]
+        locked_dispatches = await engine._lock_dispatches_for_update(session, active_ids)
+        dsp = locked_dispatches.get(dispatch_id)
+        # A deferred usage callback may arrive after completion or redispatch.
+        aborted = False
+        if (
+            run is not None and run.state not in engine.TERMINAL_RUN_STATES
+            and nr is not None and nr.run_id == run.id
+            and dsp is not None and dsp.run_id == run.id and dsp.node_run_id == nr.id
+            and dsp.state == "running" and dsp.result_received_at is None
+            and dsp.abort_requested_at is None
+        ):
+            aborted = await engine.transition_node_cas(
+                session,
+                nr.id,
+                dsp.fencing_token,
+                ("running", "unknown"),
+                {
+                    "state": "failed",
+                    "error": err_msg,
+                    "completed_at": now,
+                    "lease_expires_at": None,
+                    "updated_at": now,
+                },
+                extra_where=(NodeRun.active_dispatch_id == dispatch_id,),
+            )
+        if aborted:
+            dsp.abort_requested_at = now
+            dsp.state = "failed"
+            dsp.finished_at = now
+            for peer in locked_dispatches.values():
+                if peer.id != dispatch_id:
+                    engine.invalidate_locked_peer(peer, now)
+            run.state = "failed"
+            run.error = err_msg
+            run.completed_at = now
+            run.updated_at = now
         await session.commit()
     await revoke_dispatch_token(ctx, dispatch_id, reason="budget_exceeded")
+    if not aborted:
+        return
     if ctx.runner_hub is not None:
         await ctx.runner_hub.request_abort(dispatch_id, reason="BUDGET_EXCEEDED")
     ctx.log.warning(
         "Proxy budget exceeded; aborting dispatch",
-        run_id=run_id,
-        node_id=node_id,
+        run_id=target_run_id,
+        node_id=target_node_id,
         dispatch_id=dispatch_id,
     )
 

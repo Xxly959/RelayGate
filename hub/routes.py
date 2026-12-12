@@ -21,7 +21,7 @@ from .auth import (
 )
 from .dag import DAGValidationError, parse_template_payload
 from .db import utcnow
-from .events import EventRepository, stream_run_events_sse
+from .events import EventRepository, resolve_sse_cursor, stream_run_events_sse
 from .idempotency import IdempotencyGuard
 from .models import (
     Dispatch,
@@ -139,7 +139,7 @@ async def _emit_bus_event(
             payload=payload,
         )
     if ctx.event_bus is not None:
-        await ctx.event_bus.publish_run_event(run_id, ev.event_id, ev.event_type)
+        await ctx.event_bus.publish_run_event(run_id, int(ev.run_seq or ev.event_id), ev.event_type)
 
 
 @router.get("/healthz")
@@ -831,7 +831,12 @@ async def get_run_artifacts_route(run_id: str, request: Request) -> dict[str, An
 
 
 @router.get("/api/runs/{run_id}/events")
-async def stream_run_events(run_id: str, request: Request, last_event_id: int = 0) -> StreamingResponse:
+async def stream_run_events(
+    run_id: str,
+    request: Request,
+    last_run_seq: int = 0,
+    last_event_id: int = 0,
+) -> StreamingResponse:
     ctx = request.app.state.ctx
     principal = resolve_principal(request, min_role="viewer")
     async with ctx.db.session() as session:
@@ -839,11 +844,13 @@ async def stream_run_events(run_id: str, request: Request, last_event_id: int = 
         if run is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
         assert_tenant_access(principal, run.tenant_id)
-
-    header_val = request.headers.get("Last-Event-ID")
-    cursor = last_event_id
-    if header_val is not None and header_val.strip().isdigit():
-        cursor = int(header_val.strip())
+        cursor = await resolve_sse_cursor(
+            session,
+            run_id,
+            raw_header=request.headers.get("Last-Event-ID"),
+            last_run_seq=last_run_seq,
+            last_event_id=last_event_id,
+        )
 
     repo = EventRepository(ctx.db)
     generator = stream_run_events_sse(
@@ -852,7 +859,7 @@ async def stream_run_events(run_id: str, request: Request, last_event_id: int = 
         event_bus=ctx.event_bus,
         metrics=ctx.metrics,
         run_id=run_id,
-        last_event_id=cursor,
+        last_run_seq=cursor,
         reconcile_interval_sec=ctx.settings.sse_reconcile_interval_sec,
         request=request,
     )

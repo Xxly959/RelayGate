@@ -35,7 +35,7 @@ class EventBus(ABC):
     def subscribe_run(self, run_id: str) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]: ...
 
     @abstractmethod
-    async def publish_control(self, message: dict[str, Any]) -> None: ...
+    async def publish_control(self, message: dict[str, Any]) -> bool: ...
 
     @abstractmethod
     @asynccontextmanager
@@ -60,7 +60,12 @@ class InMemoryEventBus(EventBus):
         return "absent"
 
     async def publish_run_event(self, run_id: str, event_id: int, event_type: str) -> None:
-        msg = {"run_id": run_id, "event_id": int(event_id), "event_type": event_type}
+        msg = {
+            "run_id": run_id,
+            "run_seq": int(event_id),
+            "event_id": int(event_id),
+            "event_type": event_type,
+        }
         for q in list(self._run_subs.get(run_id, ())):
             try:
                 q.put_nowait(msg)
@@ -78,12 +83,14 @@ class InMemoryEventBus(EventBus):
             if not self._run_subs[run_id]:
                 self._run_subs.pop(run_id, None)
 
-    async def publish_control(self, message: dict[str, Any]) -> None:
+    async def publish_control(self, message: dict[str, Any]) -> bool:
+        published = True
         for q in list(self._ctrl_subs):
             try:
                 q.put_nowait(dict(message))
             except asyncio.QueueFull:
-                pass
+                published = False
+        return published
 
     @asynccontextmanager
     async def subscribe_control(self) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
@@ -235,7 +242,12 @@ class RedisEventBus(EventBus):
         if self._client is None:
             return
         payload = json.dumps(
-            {"run_id": run_id, "event_id": int(event_id), "event_type": event_type},
+            {
+                "run_id": run_id,
+                "run_seq": int(event_id),
+                "event_id": int(event_id),
+                "event_type": event_type,
+            },
             separators=(",", ":"),
         )
         try:
@@ -276,17 +288,19 @@ class RedisEventBus(EventBus):
                         except Exception:
                             pass
 
-    async def publish_control(self, message: dict[str, Any]) -> None:
+    async def publish_control(self, message: dict[str, Any]) -> bool:
         if self._client is None:
-            return
+            return False
         try:
             await self._client.publish(
                 self.CONTROL_CHANNEL, json.dumps(message, ensure_ascii=False, separators=(",", ":"))
             )
             self._healthy = True
+            return True
         except Exception as exc:
             self._healthy = False
             self.log.warning("Redis control PUBLISH failed", extra={"err": str(exc)})
+            return False
 
     @asynccontextmanager
     async def subscribe_control(self) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:

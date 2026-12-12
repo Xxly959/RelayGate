@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -550,92 +551,104 @@ async def test_dual_layer_tenant_quota_and_usage_api(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_redis_lua_dual_layer_tenant_quota() -> None:
     """Verify Redis 7 Lua scripts atomically enforce dispatch + tenant dual-layer quota."""
-    if not shutil.which("docker"):
-        pytest.skip("docker not installed")
-    probe = subprocess.run(["docker", "info"], capture_output=True)
-    if probe.returncode != 0:
-        pytest.skip("docker daemon unavailable")
+    env_redis_url = os.environ.get("RELAYGATE_TEST_REDIS_URL", "").strip()
+    cname = ""
+    if env_redis_url:
+        redis_url = env_redis_url
+    else:
+        if not shutil.which("docker"):
+            pytest.skip("docker not installed")
+        probe = subprocess.run(["docker", "info"], capture_output=True)
+        if probe.returncode != 0:
+            pytest.skip("docker daemon unavailable")
 
-    redis_port = _free_port()
-    cname = f"rg-test-redis-quota-{uuid.uuid4().hex[:8]}"
-    subprocess.run(
-        [
-            "docker",
-            "run",
-            "-d",
-            "--rm",
-            "--name",
-            cname,
-            "-p",
-            f"127.0.0.1:{redis_port}:6379",
-            "redis:7-alpine",
-            "redis-server",
-            "--save",
-            "",
-            "--appendonly",
-            "no",
-        ],
-        check=True,
-        capture_output=True,
-    )
-    store = RedisProxyTokenStore(f"redis://127.0.0.1:{redis_port}/0")
+        redis_port = _free_port()
+        cname = f"rg-test-redis-quota-{uuid.uuid4().hex[:8]}"
+        subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                cname,
+                "-p",
+                f"127.0.0.1:{redis_port}:6379",
+                "redis:7-alpine",
+                "redis-server",
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        redis_url = f"redis://127.0.0.1:{redis_port}/0"
+
+    suffix = uuid.uuid4().hex[:8]
+    tenant_id = f"t_redis_{suffix}"
+    h1 = f"h_tok_1_{suffix}"
+    h2 = f"h_tok_2_{suffix}"
+    store = RedisProxyTokenStore(redis_url)
     try:
         await store.start()
         # Wait for Redis readiness
         for _ in range(30):
             try:
-                await store.set_tenant_quota("t_redis", max_tokens=100, max_requests=2, enabled=True)
+                await store.set_tenant_quota(tenant_id, max_tokens=100, max_requests=2, enabled=True)
                 break
             except Exception:
                 await asyncio.sleep(0.1)
 
         await store.issue_token(
-            token_hash="h_tok_1",
+            token_hash=h1,
             dispatch_id="dsp1",
             run_id="run1",
             node_id="n1",
             max_tokens=5000,
             max_requests=50,
             ttl_sec=60,
-            tenant_id="t_redis",
+            tenant_id=tenant_id,
         )
         await store.issue_token(
-            token_hash="h_tok_2",
+            token_hash=h2,
             dispatch_id="dsp2",
             run_id="run1",
             node_id="n2",
             max_tokens=5000,
             max_requests=50,
             ttl_sec=60,
-            tenant_id="t_redis",
+            tenant_id=tenant_id,
         )
 
         # Reserve 2 requests across 2 different dispatches under same tenant
-        r1 = await store.check_and_reserve_request("h_tok_1")
-        assert r1.ok and r1.tenant_id == "t_redis"
-        r2 = await store.check_and_reserve_request("h_tok_2")
+        r1 = await store.check_and_reserve_request(h1)
+        assert r1.ok and r1.tenant_id == tenant_id
+        r2 = await store.check_and_reserve_request(h2)
         assert r2.ok
 
         # 3rd request hits tenant max_requests=2 atomically!
-        r3 = await store.check_and_reserve_request("h_tok_1")
+        r3 = await store.check_and_reserve_request(h1)
         assert not r3.ok and r3.code == "TENANT_QUOTA_EXCEEDED"
 
         # Stream alive check rejects when pending_est exceeds tenant max_tokens=100
-        alive_ok = await store.check_stream_alive("h_tok_1", pending_estimated_tokens=80)
+        alive_ok = await store.check_stream_alive(h1, pending_estimated_tokens=80)
         assert alive_ok.ok
-        alive_over = await store.check_stream_alive("h_tok_1", pending_estimated_tokens=120)
+        alive_over = await store.check_stream_alive(h1, pending_estimated_tokens=120)
         assert not alive_over.ok and alive_over.code == "TENANT_QUOTA_EXCEEDED"
 
         # Settle tokens updates tenant layer too
-        exceeded, _ = await store.settle_tokens("h_tok_1", delta_tokens=60, delta_estimated=0)
+        exceeded, _ = await store.settle_tokens(h1, delta_tokens=60, delta_estimated=0)
         assert not exceeded
-        usage = await store.get_tenant_usage("t_redis")
+        usage = await store.get_tenant_usage(tenant_id)
         assert usage is not None
         assert usage["used_tokens"] == 60
         assert usage["used_requests"] == 2
     finally:
         await store.close()
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+        if cname:
+            subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
 
 
 @pytest.mark.asyncio

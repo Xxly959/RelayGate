@@ -292,8 +292,10 @@ async def test_lease_unknown_claim_and_manual_redispatch_fencing(tmp_path) -> No
             await session.refresh(draft)
             assert draft.state == "running"
 
-            # Simulate Hub restart quarantining running -> unknown
-            quarantined = await engine.mark_running_unknown_on_startup(session)
+            # Simulate lease expiry past grace period -> running -> unknown
+            quarantined = await engine.expire_stale_leases(
+                session, grace_sec=5.0, now=utcnow() + timedelta(seconds=60)
+            )
             assert len(quarantined) == 1
             await session.refresh(draft)
             assert draft.state == "unknown"
@@ -557,7 +559,9 @@ async def test_queued_conflict_check_and_unclaimed_unknown_isolation(tmp_path) -
             draft_x = next(n for n in nodes_x if n.node_key == "draft")
             dsp_x = await engine.allocate_dispatch(session, run_x, draft_x, "runner-owner", 30.0)
             assert dsp_x is not None
-            await engine.mark_running_unknown_on_startup(session)
+            await engine.expire_stale_leases(
+                session, grace_sec=5.0, now=utcnow() + timedelta(seconds=60)
+            )
             bad_claim = await engine.adjudicate_reconnect_claim(
                 session,
                 "runner-imposter",
@@ -586,3 +590,122 @@ async def test_list_runs_pagination_and_node_ordering(tmp_path) -> None:
             assert [r["id"] for r in rows] == [created_ids[2], created_ids[1]]
             for r in rows:
                 assert [n["node_key"] for n in r["nodes"]] == ["draft", "verify", "review", "signoff"]
+
+
+async def test_hub_restart_preserves_running_and_lease_expiry_guards_renewal(tmp_path) -> None:
+    """Starting a second Hub must not quarantine running nodes; lease expiry must not overwrite renewed leases."""
+    cfg_a = HubSettings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'rolling.db'}",
+        redis_url="",
+        workspace_root=str(tmp_path / "workspaces"),
+        hub_instance_id="hub-a",
+    )
+    cfg_b = HubSettings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'rolling.db'}",
+        redis_url="",
+        workspace_root=str(tmp_path / "workspaces"),
+        hub_instance_id="hub-b",
+    )
+    app_a = create_app(cfg_a)
+    async with app_a.router.lifespan_context(app_a):
+        ctx_a = app_a.state.ctx
+        async with ctx_a.db.session() as session:
+            run, nodes = await engine.create_run(
+                session,
+                RunCreateRequest(objective="Rolling restart safety"),
+                ctx_a.settings.resolved_workspace_root,
+            )
+            draft = next(n for n in nodes if n.node_key == "draft")
+            dsp = await engine.allocate_dispatch(session, run, draft, "runner-on-a", lease_ttl_sec=10.0)
+            assert dsp is not None
+            assert draft.state == "running"
+
+        # Start and restart Hub B against the same shared DB -> Hub A's running node stays running
+        app_b = create_app(cfg_b)
+        async with app_b.router.lifespan_context(app_b):
+            async with ctx_a.db.session() as session:
+                refreshed = await session.get(NodeRun, draft.id)
+                assert refreshed is not None
+                assert refreshed.state == "running"
+
+        # Simulate TOCTOU race: lease_expires_at is stale at SELECT time, but renew_lease extends it
+        # right before the conditional UPDATE in transition_node_cas runs.
+        async with ctx_a.db.session() as session:
+            stale_now = utcnow() + timedelta(seconds=20)
+            cutoff = stale_now - timedelta(seconds=5.0)
+            # Renew lease into the future (after cutoff) with same fencing_token
+            renewed = await engine.renew_lease(session, draft.id, dsp.fencing_token, lease_ttl_sec=60.0)
+            assert renewed is True
+            # Conditional expiry UPDATE using the stale cutoff MUST affect 0 rows
+            overwrote = await engine.transition_node_cas(
+                session,
+                draft.id,
+                dsp.fencing_token,
+                ("running",),
+                {"state": "unknown", "updated_at": stale_now},
+                extra_where=(
+                    NodeRun.lease_expires_at.is_not(None),
+                    NodeRun.lease_expires_at < cutoff,
+                ),
+            )
+            assert overwrote is False
+            latest = await session.get(NodeRun, draft.id)
+            assert latest is not None and latest.state == "running"
+
+
+async def test_run_seq_backfill_and_legacy_cursor_resolution(tmp_path) -> None:
+    """Existing run_seq=NULL rows backfill cleanly and legacy event_id cursors map to exact run_seq."""
+    from hub.events import EventRepository, resolve_sse_cursor
+    from hub.models import RunEvent
+
+    app = create_app(_settings(tmp_path))
+    async with app.router.lifespan_context(app):
+        ctx = app.state.ctx
+        repo = EventRepository(ctx.db)
+        async with ctx.db.session() as session:
+            # First run consumes event_id 1..3 so second run's event_ids are strictly larger than its run_seqs
+            run1, _ = await engine.create_run(
+                session, RunCreateRequest(objective="Seed run 1"), ctx.settings.resolved_workspace_root
+            )
+            for i in range(3):
+                await repo.emit_hub_event(session, run_id=run1.id, event_type="seed.ev", payload={"i": i})
+
+            run2, _ = await engine.create_run(
+                session, RunCreateRequest(objective="Legacy run 2"), ctx.settings.resolved_workspace_root
+            )
+            now = utcnow()
+            legacy_rows = [
+                RunEvent(
+                    run_id=run2.id,
+                    run_seq=None,
+                    node_id="n1",
+                    dispatch_id=f"legacy_dsp_{i}",
+                    fencing_token=1,
+                    seq=1,
+                    event_type="legacy.ev",
+                    payload_json={"i": i},
+                    is_stale=False,
+                    created_at=now,
+                )
+                for i in range(1, 5)
+            ]
+            session.add_all(legacy_rows)
+            await session.commit()
+            eids = [int(r.event_id) for r in legacy_rows]
+            assert eids[0] >= 4
+
+        # Run additive migration -> backfills run_seq 1..4 and run_event_cursors
+        await ctx.db.init_schema()
+
+        async with ctx.db.session() as session:
+            # New event emitted after migration must get run_seq == 5
+            ev5 = await repo.emit_hub_event(session, run_id=run2.id, event_type="new.ev", payload={"i": 5})
+            assert int(ev5.run_seq or 0) == 5
+
+            # Cursor resolution: versioned rseq:, tagged eid:, and bare legacy event_id
+            assert await resolve_sse_cursor(session, run2.id, raw_header="rseq:2") == 2
+            assert await resolve_sse_cursor(session, run2.id, raw_header=f"eid:{eids[1]}") == 2
+            assert await resolve_sse_cursor(session, run2.id, raw_header=str(eids[2])) == 3
+            assert await resolve_sse_cursor(session, run2.id, last_run_seq=4) == 4
+            tail = await repo.fetch_events_after(session, run2.id, 3)
+            assert [int(e.run_seq or 0) for e in tail] == [4, 5]

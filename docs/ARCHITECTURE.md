@@ -40,16 +40,22 @@ flowchart TB
 | `workflow_templates` | `id`, `name`, `version`, `description`, `max_rework_rounds`, `definition_json`, `created_at` | `UNIQUE(name, version)` 保证模板版本不可变 |
 | `workflow_runs` | `id`, `template_id`, `template_name`, `template_version`, `objective`, `acceptance_criteria_json`, `workspace_dir`, `state`, `rework_round`, `max_rework_rounds`, `harness_overrides_json`, `error`, `created_at`, `updated_at`, `completed_at` | `INDEX(state, created_at)` |
 | `node_runs` | `id`, `run_id`, `node_key`, `node_type`, `name`, `workdir_subdir`, `harness`, `state`, `attempt`, `fencing_token`, `active_dispatch_id`, `lease_owner`, `lease_expires_at`, `handoff_in_json`, `output_json`, `review_verdict_json`, `verify_results_json`, `error`, `started_at`, `completed_at`, `updated_at` | `UNIQUE(run_id, node_key)`；状态推进全链路带 `WHERE id=:id AND fencing_token=:expected` 原子 CAS |
-| `dispatches` | `id (dispatch_id)`, `run_id`, `node_run_id`, `runner_id`, `harness`, `fencing_token`, `state`, `ack_seq`, `max_seq`, `abort_requested_at`, `created_at`, `finished_at` | 记录每次派发的唯一 `dispatch_id` 与 `fencing_token` |
-| `run_events` | `event_id (BIGINT AUTO_INCREMENT PK)`, `run_id`, `node_id`, `dispatch_id`, `fencing_token`, `seq`, `event_type`, `payload_json`, `is_stale`, `created_at` | `UNIQUE(dispatch_id, seq)`；`INDEX(run_id, is_stale, event_id)`；SSE `Last-Event-ID` 直接使用 `event_id` |
+| `dispatches` | `id (dispatch_id)`, `run_id`, `node_run_id`, `runner_id`, `harness`, `fencing_token`, `state`, `ack_seq`, `max_seq`, `abort_requested_at`, `peer_abort_due_at`, `result_received_at`, `result_status`, `result_outcome`, `created_at`, `finished_at` | 记录每次派发的唯一 `dispatch_id`、`fencing_token` 与同事务结果接收凭据（用于 `job.result.ack` 幂等去重） |
+| `run_event_cursors` | `run_id (PK)`, `last_seq` | 按 Run 隔离的事件计数行，写入同事务内 `FOR UPDATE` 串行分配 `run_seq`，消除 MySQL MVCC 并发漏帧 |
+| `run_events` | `event_id (BIGINT AUTO_INCREMENT PK)`, `run_id`, `run_seq`, `node_id`, `dispatch_id`, `fencing_token`, `seq`, `event_type`, `payload_json`, `is_stale`, `created_at` | `UNIQUE(dispatch_id, seq)`；`UNIQUE(run_id, run_seq)`；`INDEX(run_id, is_stale, run_seq)`；SSE `Last-Event-ID` 使用 `rseq:<run_seq>`（兼容旧 `event_id` 游标翻译） |
 | `proxy_tokens` | `token_hash (PK)`, `dispatch_id`, `run_id`, `node_id`, `max_tokens`, `max_requests`, `used_tokens`, `used_requests`, `estimated_tokens`, `revoked`, `revoke_reason`, `expires_at`, `created_at`, `revoked_at` | 短 TTL 凭据与最终用量审计 |
 | `idempotency_keys` | `idempotency_key (PK)`, `route`, `request_hash`, `status_code`, `response_json`, `created_at` | 写接口防重放，同 Key 不同 Payload 返回 `409` |
 | `runners` | `runner_id (PK)`, `host`, `hub_instance_id`, `harnesses_json`, `sandbox_mode`, `max_concurrent`, `busy`, `online`, `last_heartbeat_at` | 在线 Runner 与能力目录 |
 
-### `(dispatch_id, seq)` 幂等写入策略
-- **MySQL 8.4**：使用 `mysql.insert(RunEvent).values(...).on_duplicate_key_update(seq=stmt.inserted.seq)` 无副作用空更新（禁用 `INSERT IGNORE`，防止静默吞掉字段超长或类型异常）。
-- **SQLite WAL**：使用 `sqlite.insert(RunEvent).values(...).on_conflict_do_nothing(index_elements=["dispatch_id", "seq"])`。
-- 入库事务内计算从 `1` 起的连续 `ack_seq` 并更新 `dispatches.ack_seq`。
+### 跨表统一锁序、`(dispatch_id, seq)` 幂等写入与按 Run 串行 `run_seq` 策略
+- **全局单调锁序（避免死锁与写偏斜）**：同一 Run 的跨表事务严格遵循 `WorkflowRun (L1) → NodeRun (L2, id ASC) → Dispatch (L3, id ASC) → RunEventCursor (L4) → RunEvent (L5)` 的局部偏序；不同 Run 之间完全无全局锁竞争。在 MySQL 8.4 InnoDB `REPEATABLE-READ` 下，状态推进与事件写入前均使用锁定当前读（`FOR UPDATE` / `FOR SHARE`）配合 SQLAlchemy `populate_existing=True` 刷新 identity map，避免旧快照读导致的并行汇合漏推进、返工并发重入或重复帧跳号。
+- **统一写入路径与负值哨兵幂等分配 `run_seq`**：无论是 Runner `event.batch` 还是 Hub 合成事件，均先锁定所需 `Dispatch`（L3，若存在）与 `run_event_cursors(run_id)`（L4，MySQL 使用无副作用主键 upsert + `FOR UPDATE`，SQLite 使用行触达写锁），再使用负值临时哨兵 `run_seq = -(idx + 1)` 执行幂等插入：
+  - MySQL 通过条件更新保护已可见的记录，SQLite 使用带条件的 `ON CONFLICT DO UPDATE`。同一派发的合法重放可以用实际重放内容替换隔离记录。已经可见的帧始终保留原始内容和序号。
+  - 仅为本事务首次变为可见的行（`run_seq < 0`）按 `seq ASC` 分配连续正序号，推进 `last_seq`。重复帧不分配序号，也不广播。
+- **增量确认**。按 `(dispatch_id, seq)` 索引扫描可见帧的连续前缀。隔离帧同样先锁当前 Run 的游标行以避免索引锁冲突，但保留 `run_seq=NULL`，不推进 `ack_seq` 或 `max_seq`。
+- **派发前复核**。调度器保存候选的返工轮次和令牌，按顺序锁定 Run 与节点后复核依赖、工作区冲突和轮次，再从同一快照构建交接内容。预算超限回调只在当前派发匹配且节点状态转换成功时标记工作流失败。
+- **并行任务取消**。返工或失败使其他派发失效时，同一事务写入 `peer_abort_due_at`。提交后、重复结果到达时以及调度维护时均可处理待取消项。每次最多处理 32 条，用 30 秒租约协调多 Hub 重试。撤销凭据并发送或发布取消指令后清除标记。发布成功不保证送达，仍在上报心跳的已失效任务会再次收到取消指令。
+- **结果、凭据与完成事件单事务原子提交**：`process_node_completion` 在同一事务内完成节点状态、Run 状态、返工重置、`dispatches.result_received_at`/`result_outcome` 与确定性合成 ID（`hubres:<dispatch_id>:<fencing_token>`）的完成事件（`node.succeeded`/`node.failed`/`node.rework`/`node.blocked`）写入并单次提交；提交前任一异常整体回滚，提交后再执行凭证吊销、Redis 广播、下发 `job.result.ack` 与唤醒调度。
 
 ---
 
@@ -138,22 +144,26 @@ sequenceDiagram
     alt 仍为 unknown 且 fencing_token 匹配
         H1-->>R: welcome {claim_decisions: [{dispatch_id, action: "claim", ack_seq}]}
         R->>H1: event.batch {dispatch_id, fencing_token, events[ack_seq+1..], replayed: true}
-        H1->>DB: (dispatch_id, seq) 幂等入库 + 分配 event_id
+        H1->>DB: 按序锁 NodeRun(S)/Dispatch(X)/RunEventCursor(X) + 负值哨兵幂等入库 + 分配 run_seq
         H1->>Red: PUBLISH relaygate:run:<run_id>
         H1-->>R: event.ack {dispatch_id, ack_seq}
+        R->>H1: job.result {dispatch_id, fencing_token, status, output}
+        H1->>DB: 单事务按序锁 Run/Nodes/Dispatches/Cursor 原子推进状态、写入凭据与 hubres 完成事件
+        H1->>Red: PUBLISH 已提交的完成事件 + 吊销 Proxy Token
+        H1-->>R: job.result.ack {dispatch_id, fencing_token, outcome, duplicate}
     else 已被人工重派(fencing_token更大) 或已取消/终态
         H1-->>R: welcome {claim_decisions: [{dispatch_id, action: "abort"}]}
         H1-->>R: job.abort {dispatch_id}
-        Note over R: Runner 立即终止本地子进程树，旧帧落库标 is_stale=true
+        Note over R: Runner 立即终止本地子进程树，旧帧落库标 is_stale=true (run_seq=NULL)
     end
 
-    W->>H2: GET /api/runs/{id}/events (Last-Event-ID: K)
+    W->>H2: GET /api/runs/{id}/events (Last-Event-ID: rseq:K)
     H2->>Red: SUBSCRIBE relaygate:run:<run_id>
-    H2->>DB: SELECT ... WHERE run_id=:id AND is_stale=FALSE AND event_id > K ORDER BY event_id ASC
+    H2->>DB: SELECT ... WHERE run_id=:id AND is_stale=FALSE AND run_seq > K ORDER BY run_seq ASC
     loop SSE 推流 + 兜底扫表和解
-        Red-->>H2: notify(run_id) -> 查 DB event_id > last_sent_id
+        Red-->>H2: notify(run_id) -> 查 DB run_seq > last_sent
         H2->>DB: 每 SSE_RECONCILE_INTERVAL_SEC (默认5s) 增量扫表兜底
-        H2-->>W: id: <event_id>\nevent: <type>\ndata: <json>
+        H2-->>W: id: rseq:<run_seq>\nevent: <type>\ndata: <json>
     end
 ```
 
@@ -166,7 +176,7 @@ stateDiagram-v2
     [*] --> pending
     pending --> queued: 上游均 succeeded 且无同工作区可写冲突
     queued --> running: 派发 dispatch + 签发 Lease & fencing_token
-    running --> unknown: Hub 重启或 Lease+Grace 超时
+    running --> unknown: Lease+Grace 超时（UPDATE 原子校验 state + fencing_token + lease_expires_at < cutoff）
     unknown --> running: 原 Runner 重连且 fencing_token 匹配 -> claim 恢复
     unknown --> queued: 人工 redispatch (fencing_token += 1)
     unknown --> failed: 人工 mark_failed
@@ -181,7 +191,7 @@ stateDiagram-v2
     rework --> blocked: rework_round >= max_rework_rounds (等待人工接管)
 ```
 
-> **不变量说明**：进入 `unknown` 隔离态后严禁 Hub 自动重派新执行；仅允许原持有该 `dispatch_id` 的同一 `runner_id` 携带精确匹配的 `fencing_token` 在重连握手时安全 `claim` 恢复为 `running`，未经认领恢复的 `unknown` 节点事件与完成上报一律按 `stale` 拒收并触发 `job.abort`。
+> 进入 `unknown` 后 Hub 不自动重派。若原 Runner 持匹配的 `dispatch_id` 和 `fencing_token` 上报事件或结果，Hub 暂存隔离事件，不确认事件或结果，并关闭连接以触发重新认领。认领成功后，Runner 从本地 Spool 重放未确认数据。已被取代、取消或归属不符的派发仍会收到 `job.abort`。
 
 ---
 

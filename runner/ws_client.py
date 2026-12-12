@@ -49,7 +49,9 @@ class RunnerClient:
 
         # Fault-injection hooks for automated Phase 2 / Phase 5 testing
         self.drop_next_ack: bool = False
+        self.drop_next_result_ack: bool = False
         self.on_event_sent: Callable[[str, int], None] | None = None
+        self.on_result_sent: Callable[[str], None] | None = None
         self.reconnect_gate = asyncio.Event()
         self.reconnect_gate.set()
 
@@ -213,6 +215,21 @@ class RunnerClient:
             self.spool.ack(str(msg.get("dispatch_id") or ""), int(msg.get("ack_seq") or 0))
             return
 
+        if op == "job.result.ack":
+            if self.drop_next_result_ack:
+                self.drop_next_result_ack = False
+                return
+            dsp_id = str(msg.get("dispatch_id") or "")
+            ack_token = msg.get("fencing_token")
+            meta = self.spool.get_meta(dsp_id) if dsp_id else None
+            if (
+                meta is not None
+                and meta.get("state") in {"succeeded", "failed"}
+                and (ack_token is None or int(ack_token) == int(meta.get("fencing_token") or 0))
+            ):
+                self.spool.mark_result_acked(dsp_id)
+            return
+
         if op == "job.abort":
             await self._abort_dispatch(
                 str(msg.get("dispatch_id") or ""),
@@ -240,7 +257,7 @@ class RunnerClient:
                     "replayed": True,
                 }
             )
-        if meta["state"] in {"succeeded", "failed"} and not meta.get("result_sent"):
+        if meta["state"] in {"succeeded", "failed"} and not meta.get("result_acked"):
             res_payload = dict(meta.get("result_payload") or {})
             ok = await self._send_ws(
                 {
@@ -254,6 +271,8 @@ class RunnerClient:
             )
             if ok:
                 self.spool.mark_result_sent(dispatch_id)
+                if self.on_result_sent is not None:
+                    self.on_result_sent(dispatch_id)
 
     async def _abort_dispatch(self, dispatch_id: str, reason: str = "") -> None:
         self.log.warning(
@@ -371,6 +390,7 @@ class RunnerClient:
             state=status,
             result_payload={"output": output, "error": error_msg},
             result_sent=False,
+            result_acked=False,
         )
         sent = await self._send_ws(
             {
@@ -384,3 +404,5 @@ class RunnerClient:
         )
         if sent:
             self.spool.mark_result_sent(dispatch_id)
+            if self.on_result_sent is not None:
+                self.on_result_sent(dispatch_id)

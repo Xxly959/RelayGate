@@ -1,0 +1,226 @@
+{
+  "generated_at_utc": "2026-12-12T03:34:10.897827+00:00",
+  "git_commit": "2c7156f5c195",
+  "git_dirty": true,
+  "environment": {
+    "mysql": "mysql:8.4 (Docker)",
+    "redis": "redis:7-alpine (Docker)",
+    "hubs": "2x FastAPI/uvicorn (bench-hub-1, bench-hub-2)",
+    "upstream": "local FastAPI mock SSE upstream"
+  },
+  "experiment_1_event_stream": {
+    "total_unique_events": 500,
+    "injected_duplicate_replays": 75,
+    "injected_dropped_publishes": 100,
+    "forced_sse_reconnects": 3,
+    "correctness_assertions": {
+      "exact_db_order_match": true,
+      "zero_loss_zero_duplicates": true,
+      "concurrent_dual_writers_events": 121,
+      "concurrent_dual_writers_dropped_publishes": 30,
+      "concurrent_dual_writers_exact_match": true,
+      "concurrent_dual_writers_wall_ms": 155.4
+    },
+    "baseline_pure_pubsub": {
+      "unique_received": 400,
+      "lost_events": 100,
+      "loss_rate_pct": 20.0,
+      "unfiltered_duplicate_rate_pct": 15.0
+    },
+    "relaygate_two_stage": {
+      "unique_received": 500,
+      "lost_events": 0,
+      "loss_rate_pct": 0.0,
+      "duplicate_events_delivered": 0,
+      "sse_reconcile_recovered_events_metric": 10,
+      "pubsub_fast_path_latency_ms": {
+        "count": 394,
+        "min": 12.367,
+        "p50": 19.427,
+        "p95": 33.356,
+        "max": 39.983,
+        "mean": 20.939
+      },
+      "tail_drop_reconcile_latency_ms": {
+        "count": 10,
+        "min": 477.015,
+        "p50": 479.205,
+        "p95": 482.138,
+        "max": 482.701,
+        "mean": 479.402
+      },
+      "reconcile_interval_sec_used": 0.5,
+      "default_reconcile_interval_sec": 5.0
+    }
+  },
+  "experiment_2_proxy_revocation": {
+    "part_2a_stop_loss": {
+      "trials": 20,
+      "stream_total_chunks": 50,
+      "chunk_interval_ms": 40.0,
+      "baseline_post_settlement": {
+        "chunks_received": 50,
+        "stop_wait_ms": 2000.0
+      },
+      "relaygate_mid_stream_revoke": {
+        "stop_latency_ms": {
+          "count": 20,
+          "min": 43.331,
+          "p50": 49.433,
+          "p95": 56.062,
+          "max": 77.333,
+          "mean": 50.377
+        },
+        "chunks_received": {
+          "count": 20,
+          "min": 3.0,
+          "p50": 3.0,
+          "p95": 3.0,
+          "max": 3.0,
+          "mean": 3.0
+        },
+        "chunks_after_revoke": {
+          "count": 20,
+          "min": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0,
+          "mean": 0.0
+        },
+        "remaining_chunks_prevented_pct": 100.0,
+        "post_revoke_401_verified": "20/20"
+      }
+    },
+    "part_2b_per_chunk_overhead": {
+      "trials": 20,
+      "chunks_per_stream": 100,
+      "total_chunks_measured": 2000,
+      "without_per_chunk_lua_stream_ms": {
+        "count": 20,
+        "min": 9.671,
+        "p50": 10.378,
+        "p95": 11.138,
+        "max": 12.005,
+        "mean": 10.44
+      },
+      "with_per_chunk_lua_stream_ms": {
+        "count": 20,
+        "min": 33.426,
+        "p50": 34.89,
+        "p95": 38.601,
+        "max": 49.226,
+        "mean": 35.608
+      },
+      "without_ms_per_chunk": 0.1044,
+      "with_ms_per_chunk": 0.3561,
+      "overhead_ms_per_chunk": 0.2517
+    },
+    "part_2c_redis_fail_closed": {
+      "proxy_status_code": 503,
+      "proxy_error_code": "PROXY_STORE_UNAVAILABLE",
+      "readyz_status_code": 200,
+      "readyz_status": "degraded",
+      "readyz_redis_component": "degraded"
+    }
+  },
+  "experiment_3_mysql_scale": {
+    "dataset": {
+      "workflow_runs": 10002,
+      "node_runs": 40008,
+      "run_events": 500622,
+      "bulk_insert_elapsed_sec": 6.3
+    },
+    "sse_resume_query": {
+      "explain_indexed": {
+        "type": "range",
+        "key": "uq_run_events_run_seq",
+        "rows": 24
+      },
+      "explain_no_index_scan": {
+        "type": "ALL",
+        "key": null,
+        "rows": 496281
+      },
+      "no_index_scan_ms": {
+        "count": 30,
+        "min": 94.317,
+        "p50": 96.169,
+        "p95": 103.388,
+        "max": 134.671,
+        "mean": 98.192
+      },
+      "composite_index_ms": {
+        "count": 30,
+        "min": 0.535,
+        "p50": 0.741,
+        "p95": 1.162,
+        "max": 1.331,
+        "mean": 0.78
+      },
+      "p95_speedup_x": 89.0
+    },
+    "run_list_page_50": {
+      "naive_n_plus_1_sqls": 101,
+      "batch_sqls": 3,
+      "naive_n_plus_1_ms": {
+        "count": 30,
+        "min": 25.158,
+        "p50": 26.233,
+        "p95": 31.994,
+        "max": 33.942,
+        "mean": 26.954
+      },
+      "batch_ms": {
+        "count": 30,
+        "min": 3.345,
+        "p50": 3.577,
+        "p95": 4.146,
+        "max": 5.528,
+        "mean": 3.711
+      },
+      "p95_speedup_x": 7.7
+    },
+    "deep_pagination_10k_runs": {
+      "sql_offset_0_ms": {
+        "count": 30,
+        "min": 0.217,
+        "p50": 0.241,
+        "p95": 0.275,
+        "max": 0.451,
+        "mean": 0.248
+      },
+      "sql_offset_9000_ms": {
+        "count": 30,
+        "min": 1.056,
+        "p50": 1.088,
+        "p95": 1.236,
+        "max": 1.255,
+        "mean": 1.114
+      },
+      "sql_keyset_cursor_ms": {
+        "count": 30,
+        "min": 0.23,
+        "p50": 0.25,
+        "p95": 0.298,
+        "max": 0.35,
+        "mean": 0.257
+      },
+      "http_api_runs_offset_0_ms": {
+        "count": 20,
+        "min": 8.179,
+        "p50": 8.648,
+        "p95": 10.608,
+        "max": 32.684,
+        "mean": 9.781
+      },
+      "http_api_runs_offset_9000_ms": {
+        "count": 20,
+        "min": 9.32,
+        "p50": 9.632,
+        "p95": 10.11,
+        "max": 10.159,
+        "mean": 9.683
+      }
+    }
+  }
+}

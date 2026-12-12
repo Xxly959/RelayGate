@@ -166,7 +166,7 @@ export const StreamPane: React.FC<StreamPaneProps> = ({
               <span className={`h-1.5 w-1.5 rounded-full ${sseStatus === "live" ? "bg-emerald-500" : "bg-amber-500 animate-pulse"}`} />
               {SSE_ZH[sseStatus] || sseStatus}
             </span>
-            <span className="mono rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-600">游标 event_id: {lastEventId}</span>
+            <span className="mono rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-600">游标 run_seq: {lastEventId}</span>
           </div>
         </div>
 
@@ -238,7 +238,7 @@ export const StreamPane: React.FC<StreamPaneProps> = ({
 
       {unknownNodes.length > 0 && (
         <div className="shrink-0 border-b border-amber-200 bg-amber-50 px-5 py-2.5 text-xs text-amber-900">
-          <div className="font-semibold">租约超时或控制面重启：以下节点已转入「未知隔离 (unknown)」，系统绝不自动重跑有副作用任务</div>
+          <div className="font-semibold">租约超时失联：以下节点已转入「未知隔离 (unknown)」，系统绝不自动重跑有副作用任务</div>
           <div className="mt-2 flex flex-wrap gap-2">
             {unknownNodes.map((un) => (
               <div key={un.id} className="flex items-center gap-2 rounded-lg border border-amber-200 bg-white px-3 py-1">

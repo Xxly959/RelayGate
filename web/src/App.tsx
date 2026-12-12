@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   clearAuthToken,
+  clearStoredEventCursor,
   connectRunEventStream,
   createRun,
   fetchAuthMe,
@@ -77,7 +78,7 @@ export default function App() {
     try {
       sessionStorage.removeItem("rg_selected_run");
       sessionStorage.removeItem(`rg_events_${staleId}`);
-      sessionStorage.removeItem(`rg_last_event_${staleId}`);
+      clearStoredEventCursor(staleId);
     } catch {
       // ignore
     }
@@ -181,16 +182,19 @@ export default function App() {
     } catch {
       // ignore
     }
+    const storedCursor = loadStoredEventCursor(selectedRunId);
     setEvents(() => {
       try {
         const cached = sessionStorage.getItem(`rg_events_${selectedRunId}`);
-        return cached ? (JSON.parse(cached) as RunEventFrame[]) : [];
+        if (!cached) return [];
+        const parsed = JSON.parse(cached) as RunEventFrame[];
+        // Keep cached frames only if compatible with per-run run_seq cursor (or legacy migration)
+        return Array.isArray(parsed) ? parsed : [];
       } catch {
         return [];
       }
     });
-    const storedCursor = loadStoredEventCursor(selectedRunId);
-    setLastEventId(storedCursor);
+    setLastEventId(storedCursor.runSeq);
     void refreshSelectedRun(selectedRunId);
 
     const ctrl = new AbortController();
@@ -200,7 +204,15 @@ export default function App() {
       {
         onEvent: (frame) => {
           setEvents((prev) => {
-            if (prev.some((p) => p.event_id === frame.event_id)) return prev;
+            if (
+              prev.some((p) =>
+                p.run_seq && frame.run_seq
+                  ? p.run_seq === frame.run_seq
+                  : p.event_id === frame.event_id
+              )
+            ) {
+              return prev;
+            }
             const next = [...prev, frame];
             try {
               sessionStorage.setItem(`rg_events_${selectedRunId}`, JSON.stringify(next.slice(-500)));
@@ -209,7 +221,7 @@ export default function App() {
             }
             return next;
           });
-          setLastEventId((cur) => Math.max(cur, frame.event_id));
+          setLastEventId((cur) => Math.max(cur, frame.run_seq || frame.event_id));
           if (frame.event_type.startsWith("node.") || frame.event_type.startsWith("run.")) {
             void refreshSelectedRun(selectedRunId);
           }

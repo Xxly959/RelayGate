@@ -100,6 +100,8 @@ export interface WorkflowRun {
 
 export interface RunEventFrame {
   event_id: number;
+  run_seq: number;
+  cursor?: string;
   run_id: string;
   node_id: string;
   dispatch_id: string;

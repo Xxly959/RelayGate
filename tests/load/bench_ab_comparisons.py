@@ -5,6 +5,7 @@ Run via:
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import math
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,8 +34,8 @@ if str(ROOT_DIR) not in sys.path:
 from hub.app import create_app
 from hub.config import HubSettings
 from hub.db import utcnow
-from hub.events import EventRepository
-from hub.models import Dispatch, WorkflowRun, WorkflowTemplate
+from hub.events import EventRepository, format_sse_cursor
+from hub.models import Dispatch, RunEvent, WorkflowRun, WorkflowTemplate
 from hub.proxy import issue_dispatch_proxy_token
 from hub.proxy_store import TokenReservationResult
 from hub.schemas import RunCreateRequest
@@ -239,7 +241,7 @@ async def run_experiment_1(app1: FastAPI, app2: FastAPI, c1: str, c2: str) -> di
         )
         assert existing_ids
         existing_events = await repo1.fetch_events_after(session, run_id, 0, limit=100)
-        baseline_cursor = max((int(e.event_id) for e in existing_events), default=0)
+        baseline_cursor = max((int(e.run_seq or 0) for e in existing_events), default=0)
 
         dsp_id = f"dsp_bench1_{uuid.uuid4().hex[:8]}"
         session.add(
@@ -295,8 +297,9 @@ async def run_experiment_1(app1: FastAPI, app2: FastAPI, c1: str, c2: str) -> di
                 if msg.get("event_type") == "bench.event":
                     pubsub_received_event_ids.append(int(msg["event_id"]))
 
-    # Track Experiment B: real SSE client on Hub-2 with 3 forced reconnects using Last-Event-ID
+    # Track Experiment B: real SSE client on Hub-2 with 3 forced reconnects using versioned Last-Event-ID
     sse_received_seqs: list[int] = []
+    sse_received_run_seqs: list[int] = []
     sse_seen_set: set[int] = set()
     sse_recv_times: dict[int, float] = {}
     sent_times: dict[int, float] = {}
@@ -310,7 +313,7 @@ async def run_experiment_1(app1: FastAPI, app2: FastAPI, c1: str, c2: str) -> di
             while len(sse_seen_set) < total_unique:
                 headers = {"Accept": "text/event-stream"}
                 if cursor > 0:
-                    headers["Last-Event-ID"] = str(cursor)
+                    headers["Last-Event-ID"] = format_sse_cursor(cursor)
                 async with sse_client.stream(
                     "GET", f"{c2}/api/runs/{run_id}/events", headers=headers
                 ) as stream_resp:
@@ -321,10 +324,12 @@ async def run_experiment_1(app1: FastAPI, app2: FastAPI, c1: str, c2: str) -> di
                             if data_lines:
                                 frame = json.loads("\n".join(data_lines))
                                 data_lines.clear()
-                                cursor = max(cursor, int(frame["event_id"]))
+                                rseq = int(frame["run_seq"])
+                                cursor = max(cursor, rseq)
                                 if frame.get("event_type") == "bench.event":
                                     bseq = int(frame["payload"]["bench_seq"])
                                     sse_received_seqs.append(bseq)
+                                    sse_received_run_seqs.append(rseq)
                                     if bseq not in sse_seen_set:
                                         sse_seen_set.add(bseq)
                                         sse_recv_times[bseq] = time.perf_counter()
@@ -344,13 +349,13 @@ async def run_experiment_1(app1: FastAPI, app2: FastAPI, c1: str, c2: str) -> di
                         if line.startswith("data:"):
                             data_lines.append(line[5:].strip())
 
-    # Configure Hub-1 drop predicate mapped by event_id -> bench_seq
-    event_id_to_bench_seq: dict[int, int] = {}
+    # Configure Hub-1 drop predicate mapped by run_seq -> bench_seq
+    run_seq_to_bench_seq: dict[int, int] = {}
 
-    def _drop_predicate(_rid: str, eid: int, etype: str) -> bool:
+    def _drop_predicate(_rid: str, rseq: int, etype: str) -> bool:
         if etype != "bench.event":
             return False
-        bseq = event_id_to_bench_seq.get(int(eid))
+        bseq = run_seq_to_bench_seq.get(int(rseq))
         return bseq in drop_seqs
 
     ctx1.event_bus.drop_next_publish_predicate = _drop_predicate
@@ -390,8 +395,9 @@ async def run_experiment_1(app1: FastAPI, app2: FastAPI, c1: str, c2: str) -> di
                     )
                 for ev in newly_head:
                     bseq = int(ev.payload_json["bench_seq"])
-                    event_id_to_bench_seq[int(ev.event_id)] = bseq
-                    await ctx1.event_bus.publish_run_event(run_id, int(ev.event_id), ev.event_type)
+                    rseq = int(ev.run_seq or ev.event_id)
+                    run_seq_to_bench_seq[rseq] = bseq
+                    await ctx1.event_bus.publish_run_event(run_id, rseq, ev.event_type)
 
                 # Wait briefly so Hub-2 processes head_events before tail_events commits
                 await asyncio.sleep(0.03)
@@ -409,8 +415,9 @@ async def run_experiment_1(app1: FastAPI, app2: FastAPI, c1: str, c2: str) -> di
                     )
                 for ev in newly_tail:
                     bseq = int(ev.payload_json["bench_seq"])
-                    event_id_to_bench_seq[int(ev.event_id)] = bseq
-                    await ctx1.event_bus.publish_run_event(run_id, int(ev.event_id), ev.event_type)
+                    rseq = int(ev.run_seq or ev.event_id)
+                    run_seq_to_bench_seq[rseq] = bseq
+                    await ctx1.event_bus.publish_run_event(run_id, rseq, ev.event_type)
             else:
                 async with ctx1.db.session() as session:
                     newly_inserted, _ = await repo1.ingest_runner_events(
@@ -424,8 +431,9 @@ async def run_experiment_1(app1: FastAPI, app2: FastAPI, c1: str, c2: str) -> di
 
                 for ev in newly_inserted:
                     bseq = int(ev.payload_json["bench_seq"])
-                    event_id_to_bench_seq[int(ev.event_id)] = bseq
-                    await ctx1.event_bus.publish_run_event(run_id, int(ev.event_id), ev.event_type)
+                    rseq = int(ev.run_seq or ev.event_id)
+                    run_seq_to_bench_seq[rseq] = bseq
+                    await ctx1.event_bus.publish_run_event(run_id, rseq, ev.event_type)
 
             # Inject 15% duplicate replays (every 2nd burst, replay 3 prior events -> 25 * 3 = 75 duplicates)
             if b % 2 == 1:
@@ -473,12 +481,147 @@ async def run_experiment_1(app1: FastAPI, app2: FastAPI, c1: str, c2: str) -> di
     sse_unique_count = len(sse_seen_set)
     sse_lost = total_unique - sse_unique_count
     sse_duplicates = len(sse_received_seqs) - sse_unique_count
+    async with ctx2.db.session() as session:
+        db_bench_run_seqs = list(
+            (
+                await session.scalars(
+                    select(RunEvent.run_seq)
+                    .where(
+                        RunEvent.run_id == run_id,
+                        RunEvent.is_stale.is_(False),
+                        RunEvent.event_type == "bench.event",
+                    )
+                    .order_by(RunEvent.run_seq.asc())
+                )
+            ).all()
+        )
+    exact_db_order_match = sse_received_run_seqs == [int(x or 0) for x in db_bench_run_seqs]
+    assert sse_lost == 0 and sse_duplicates == 0 and exact_db_order_match
+
+    # Concurrent dual-writer sub-check: 2 concurrent writers on the same run + 25% publish drops + SSE reconnect
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        conc_run_id = (
+            await client.post(
+                f"{c1}/api/runs",
+                json={"objective": "Bench 1B concurrent writers", "draft_harness": "mock", "review_harness": "mock"},
+            )
+        ).json()["id"]
+    conc_total = 1 + 120  # run.created + 60 writerA + 60 writerB
+    conc_sse: list[int] = []
+    conc_done = asyncio.Event()
+    conc_drops = 0
+
+    def _conc_drop(_rid: str, rseq: int, etype: str) -> bool:
+        nonlocal conc_drops
+        if _rid == conc_run_id and etype != "run.created" and int(rseq) % 4 == 0:
+            conc_drops += 1
+            return True
+        return False
+
+    ctx1.event_bus.drop_next_publish_predicate = _conc_drop
+
+    async def _conc_sse_reader() -> None:
+        cursor = 0
+        reconnected = False
+        async with httpx.AsyncClient(timeout=20.0) as sc:
+            while len(conc_sse) < conc_total:
+                hdrs = {"Accept": "text/event-stream"}
+                if cursor > 0:
+                    hdrs["Last-Event-ID"] = format_sse_cursor(cursor)
+                async with sc.stream("GET", f"{c2}/api/runs/{conc_run_id}/events", headers=hdrs) as sr:
+                    assert sr.status_code == 200
+                    dlines: list[str] = []
+                    async for ln in sr.aiter_lines():
+                        if ln == "":
+                            if dlines:
+                                fr = json.loads("\n".join(dlines))
+                                dlines.clear()
+                                rseq = int(fr["run_seq"])
+                                conc_sse.append(rseq)
+                                cursor = max(cursor, rseq)
+                                if len(conc_sse) >= conc_total:
+                                    conc_done.set()
+                                    return
+                                if len(conc_sse) == 55 and not reconnected:
+                                    reconnected = True
+                                    break
+                            continue
+                        if ln.startswith("data:"):
+                            dlines.append(ln[5:].strip())
+
+    conc_sse_task = asyncio.create_task(_conc_sse_reader())
+    await asyncio.sleep(0.15)
+
+    async def _conc_writer(tag: str, count: int) -> None:
+        dsp = f"dsp_conc_{tag}_{uuid.uuid4().hex[:6]}"
+        async with ctx1.db.session() as s:
+            s.add(
+                Dispatch(
+                    id=dsp,
+                    run_id=conc_run_id,
+                    node_run_id=f"nr_{tag}",
+                    runner_id="bench-runner-1",
+                    harness="mock",
+                    fencing_token=1,
+                    state="running",
+                    ack_seq=0,
+                    max_seq=0,
+                    created_at=utcnow(),
+                )
+            )
+            await s.commit()
+        for b_start in range(1, count + 1, 5):
+            batch = [
+                {"seq": s_idx, "event_type": "bench.conc", "payload": {"w": tag, "s": s_idx}}
+                for s_idx in range(b_start, min(count + 1, b_start + 5))
+            ]
+            async with ctx1.db.session() as s:
+                evs, _ = await repo1.ingest_runner_events(
+                    s,
+                    dispatch_id=dsp,
+                    run_id=conc_run_id,
+                    node_id=f"nr_{tag}",
+                    fencing_token=1,
+                    events=batch,
+                )
+            for ev in evs:
+                await ctx1.event_bus.publish_run_event(conc_run_id, int(ev.run_seq or 0), ev.event_type)
+
+    try:
+        t_conc0 = time.perf_counter()
+        await asyncio.gather(_conc_writer("A", 60), _conc_writer("B", 60))
+        await asyncio.wait_for(conc_done.wait(), timeout=15.0)
+        conc_wall_ms = round((time.perf_counter() - t_conc0) * 1000.0, 2)
+        await conc_sse_task
+    finally:
+        ctx1.event_bus.drop_next_publish_predicate = None
+
+    async with ctx2.db.session() as s:
+        conc_db_seqs = list(
+            (
+                await s.scalars(
+                    select(RunEvent.run_seq)
+                    .where(RunEvent.run_id == conc_run_id, RunEvent.is_stale.is_(False))
+                    .order_by(RunEvent.run_seq.asc())
+                )
+            ).all()
+        )
+    conc_exact_match = conc_sse == [int(x or 0) for x in conc_db_seqs] == list(range(1, conc_total + 1))
+    assert conc_exact_match
 
     return {
         "total_unique_events": total_unique,
         "injected_duplicate_replays": raw_duplicate_replays_injected,
         "injected_dropped_publishes": len(drop_seqs),
         "forced_sse_reconnects": len(triggered_disconnects),
+        "correctness_assertions": {
+            "exact_db_order_match": exact_db_order_match,
+            "zero_loss_zero_duplicates": sse_lost == 0 and sse_duplicates == 0,
+            "concurrent_dual_writers_events": conc_total,
+            "concurrent_dual_writers_dropped_publishes": conc_drops,
+            "concurrent_dual_writers_exact_match": conc_exact_match,
+            "concurrent_dual_writers_wall_ms": conc_wall_ms,
+        },
         "baseline_pure_pubsub": {
             "unique_received": pubsub_unique_count,
             "lost_events": pubsub_lost,
@@ -667,7 +810,7 @@ async def run_experiment_2(app1: FastAPI, app2: FastAPI, c1: str, c2: str) -> di
 # ---------------------------------------------------------------------------
 # Experiment 3: MySQL 8.4 Scale Benchmark (10k runs, 40k nodes, 500k events)
 # ---------------------------------------------------------------------------
-async def run_experiment_3(app1: FastAPI) -> dict[str, Any]:
+async def run_experiment_3(app1: FastAPI, c1: str) -> dict[str, Any]:
     ctx1 = app1.state.ctx
     num_runs = 10_000
     nodes_per_run = 4
@@ -683,25 +826,22 @@ async def run_experiment_3(app1: FastAPI) -> dict[str, Any]:
 
     t_insert_start = time.perf_counter()
     now_str = utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    base_ts = datetime(2026, 12, 1, 0, 0, 0)
 
     async with ctx1.db.engine.connect() as conn:
-        # 1. Insert 10,000 workflow_runs
+        # 1. Insert 10,000 workflow_runs with strictly monotonic created_at
         for start in range(0, num_runs, batch_size):
             end = min(num_runs, start + batch_size)
             vals = []
             for i in range(start, end):
                 rid = f"run_scale_{i:06d}"
-                # Increment timestamp slightly by second so ORDER BY created_at DESC is deterministic
-                ts_sec = (i % 59)
-                ts_min = (i // 60) % 59
-                ts_hr = (i // 3600) % 23
-                ts = f"2026-12-01 {ts_hr:02d}:{ts_min:02d}:{ts_sec:02d}"
+                ts = (base_ts + timedelta(seconds=i)).strftime("%Y-%m-%d %H:%M:%S")
                 vals.append(
-                    f"('{rid}','{tpl_id}','standard-delivery',1,'scale obj {i}','[]','/tmp/ws/{rid}','succeeded',0,3,'{{}}','','{ts}','{ts}','{ts}')"
+                    f"('{rid}','default','{tpl_id}','standard-delivery',1,'scale obj {i}','[]','/tmp/ws/{rid}','succeeded',0,3,'{{}}','','{ts}','{ts}','{ts}')"
                 )
             sql = (
                 "INSERT INTO workflow_runs "
-                "(id,template_id,template_name,template_version,objective,acceptance_criteria_json,workspace_dir,state,rework_round,max_rework_rounds,harness_overrides_json,error,created_at,updated_at,completed_at) "
+                "(id,tenant_id,template_id,template_name,template_version,objective,acceptance_criteria_json,workspace_dir,state,rework_round,max_rework_rounds,harness_overrides_json,error,created_at,updated_at,completed_at) "
                 "VALUES " + ",".join(vals)
             )
             await conn.exec_driver_sql(sql)
@@ -736,19 +876,19 @@ async def run_experiment_3(app1: FastAPI) -> dict[str, Any]:
             await conn.exec_driver_sql(sql)
             await conn.commit()
 
-        # 3. Insert 500,000 run_events (50 per run)
+        # 3. Insert 500,000 run_events (50 per run) with contiguous per-run run_seq
         ev_rows: list[str] = []
         for i in range(num_runs):
             rid = f"run_scale_{i:06d}"
             dsp = f"dsp_scale_{i:06d}"
             for s in range(1, events_per_run + 1):
                 ev_rows.append(
-                    f"('{rid}','nr_scale_{i:06d}_0','{dsp}',1,{s},'node.output','{{\"s\":{s}}}',0,'{now_str}')"
+                    f"('{rid}',{s},'nr_scale_{i:06d}_0','{dsp}',1,{s},'node.output','{{\"s\":{s}}}',0,'{now_str}')"
                 )
                 if len(ev_rows) >= batch_size:
                     sql = (
                         "INSERT INTO run_events "
-                        "(run_id,node_id,dispatch_id,fencing_token,seq,event_type,payload_json,is_stale,created_at) "
+                        "(run_id,run_seq,node_id,dispatch_id,fencing_token,seq,event_type,payload_json,is_stale,created_at) "
                         "VALUES " + ",".join(ev_rows)
                     )
                     await conn.exec_driver_sql(sql)
@@ -757,7 +897,7 @@ async def run_experiment_3(app1: FastAPI) -> dict[str, Any]:
         if ev_rows:
             sql = (
                 "INSERT INTO run_events "
-                "(run_id,node_id,dispatch_id,fencing_token,seq,event_type,payload_json,is_stale,created_at) "
+                "(run_id,run_seq,node_id,dispatch_id,fencing_token,seq,event_type,payload_json,is_stale,created_at) "
                 "VALUES " + ",".join(ev_rows)
             )
             await conn.exec_driver_sql(sql)
@@ -774,61 +914,55 @@ async def run_experiment_3(app1: FastAPI) -> dict[str, Any]:
         cnt_events = (await conn.execute(text("SELECT COUNT(*) FROM run_events"))).scalar_one()
 
         target_run_id = "run_scale_005000"
-        first_eid = (
-            await conn.execute(
-                text("SELECT MIN(event_id) FROM run_events WHERE run_id = :rid"),
-                {"rid": target_run_id},
-            )
-        ).scalar_one()
-        cursor_eid = int(first_eid) + 25  # resume halfway through the run
+        cursor_rseq = 26  # resume halfway through the 50-event run -> expects 24 rows (27..50)
 
         # 3A: EXPLAIN & Timed SSE Resume Query (Indexed vs IGNORE INDEX full table scan)
         q_sse_idx = text(
-            "SELECT event_id, run_id, node_id, dispatch_id, fencing_token, seq, event_type, payload_json, is_stale, created_at "
+            "SELECT event_id, run_id, run_seq, node_id, dispatch_id, fencing_token, seq, event_type, payload_json, is_stale, created_at "
             "FROM run_events "
-            "WHERE run_id = :rid AND is_stale = 0 AND event_id > :eid "
-            "ORDER BY event_id ASC LIMIT 500"
+            "WHERE run_id = :rid AND is_stale = 0 AND run_seq > :rseq "
+            "ORDER BY run_seq ASC LIMIT 500"
         )
         q_sse_scan = text(
-            "SELECT event_id, run_id, node_id, dispatch_id, fencing_token, seq, event_type, payload_json, is_stale, created_at "
-            "FROM run_events IGNORE INDEX (ix_run_events_sse) "
-            "WHERE run_id = :rid AND is_stale = 0 AND event_id > :eid "
-            "ORDER BY event_id ASC LIMIT 500"
+            "SELECT event_id, run_id, run_seq, node_id, dispatch_id, fencing_token, seq, event_type, payload_json, is_stale, created_at "
+            "FROM run_events IGNORE INDEX (ix_run_events_sse, uq_run_events_run_seq) "
+            "WHERE run_id = :rid AND is_stale = 0 AND run_seq > :rseq "
+            "ORDER BY run_seq ASC LIMIT 500"
         )
 
         exp_idx = (
             await conn.execute(
                 text(
-                    "EXPLAIN SELECT event_id, run_id, node_id, dispatch_id, fencing_token, seq, event_type, payload_json, is_stale, created_at "
-                    "FROM run_events WHERE run_id = :rid AND is_stale = 0 AND event_id > :eid ORDER BY event_id ASC LIMIT 500"
+                    "EXPLAIN SELECT event_id, run_id, run_seq, node_id, dispatch_id, fencing_token, seq, event_type, payload_json, is_stale, created_at "
+                    "FROM run_events WHERE run_id = :rid AND is_stale = 0 AND run_seq > :rseq ORDER BY run_seq ASC LIMIT 500"
                 ),
-                {"rid": target_run_id, "eid": cursor_eid},
+                {"rid": target_run_id, "rseq": cursor_rseq},
             )
         ).mappings().first()
         exp_scan = (
             await conn.execute(
                 text(
-                    "EXPLAIN SELECT event_id, run_id, node_id, dispatch_id, fencing_token, seq, event_type, payload_json, is_stale, created_at "
-                    "FROM run_events IGNORE INDEX (ix_run_events_sse) WHERE run_id = :rid AND is_stale = 0 AND event_id > :eid ORDER BY event_id ASC LIMIT 500"
+                    "EXPLAIN SELECT event_id, run_id, run_seq, node_id, dispatch_id, fencing_token, seq, event_type, payload_json, is_stale, created_at "
+                    "FROM run_events IGNORE INDEX (ix_run_events_sse, uq_run_events_run_seq) WHERE run_id = :rid AND is_stale = 0 AND run_seq > :rseq ORDER BY run_seq ASC LIMIT 500"
                 ),
-                {"rid": target_run_id, "eid": cursor_eid},
+                {"rid": target_run_id, "rseq": cursor_rseq},
             )
         ).mappings().first()
 
         for _ in range(3):
-            (await conn.execute(q_sse_idx, {"rid": target_run_id, "eid": cursor_eid})).all()
-            (await conn.execute(q_sse_scan, {"rid": target_run_id, "eid": cursor_eid})).all()
+            (await conn.execute(q_sse_idx, {"rid": target_run_id, "rseq": cursor_rseq})).all()
+            (await conn.execute(q_sse_scan, {"rid": target_run_id, "rseq": cursor_rseq})).all()
 
         sse_idx_ms: list[float] = []
         sse_scan_ms: list[float] = []
         for _ in range(30):
             t0 = time.perf_counter()
-            rows_i = (await conn.execute(q_sse_idx, {"rid": target_run_id, "eid": cursor_eid})).all()
+            rows_i = (await conn.execute(q_sse_idx, {"rid": target_run_id, "rseq": cursor_rseq})).all()
             sse_idx_ms.append((time.perf_counter() - t0) * 1000.0)
             assert len(rows_i) == 24
 
             t0 = time.perf_counter()
-            rows_s = (await conn.execute(q_sse_scan, {"rid": target_run_id, "eid": cursor_eid})).all()
+            rows_s = (await conn.execute(q_sse_scan, {"rid": target_run_id, "rseq": cursor_rseq})).all()
             sse_scan_ms.append((time.perf_counter() - t0) * 1000.0)
             assert len(rows_s) == 24
 
@@ -895,6 +1029,65 @@ async def run_experiment_3(app1: FastAPI) -> dict[str, Any]:
             batch_ms.append((time.perf_counter() - t0) * 1000.0)
             assert c_n1 == c_b == 50 * nodes_per_run
 
+        # 3C: Deep Pagination Degradation (OFFSET 0 vs OFFSET 9000 vs Keyset Cursor on tenant+created_at)
+        q_page_off0 = text(
+            "SELECT id, created_at FROM workflow_runs "
+            "WHERE tenant_id = 'default' ORDER BY created_at DESC LIMIT 50 OFFSET 0"
+        )
+        q_page_off9000 = text(
+            "SELECT id, created_at FROM workflow_runs "
+            "WHERE tenant_id = 'default' ORDER BY created_at DESC LIMIT 50 OFFSET 9000"
+        )
+        deep_cursor_ts = (base_ts + timedelta(seconds=999)).strftime("%Y-%m-%d %H:%M:%S")
+        q_page_keyset = text(
+            "SELECT id, created_at FROM workflow_runs "
+            "WHERE tenant_id = 'default' AND created_at < :cursor_ts "
+            "ORDER BY created_at DESC LIMIT 50"
+        )
+        for _ in range(3):
+            (await conn.execute(q_page_off0)).all()
+            (await conn.execute(q_page_off9000)).all()
+            (await conn.execute(q_page_keyset, {"cursor_ts": deep_cursor_ts})).all()
+
+        off0_ms: list[float] = []
+        off9000_ms: list[float] = []
+        keyset_ms: list[float] = []
+        for _ in range(30):
+            t0 = time.perf_counter()
+            r0 = (await conn.execute(q_page_off0)).all()
+            off0_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert len(r0) == 50
+
+            t0 = time.perf_counter()
+            r9k = (await conn.execute(q_page_off9000)).all()
+            off9000_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert len(r9k) == 50
+
+            t0 = time.perf_counter()
+            rk = (await conn.execute(q_page_keyset, {"cursor_ts": deep_cursor_ts})).all()
+            keyset_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert len(rk) == 50
+
+    # 3D: End-to-End FastAPI HTTP GET /api/runs on 10,000-run table (offset=0 vs offset=9000)
+    http_off0_ms: list[float] = []
+    http_off9000_ms: list[float] = []
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for _ in range(3):
+            r = await client.get(f"{c1}/api/runs?limit=50&offset=0")
+            assert r.status_code == 200 and len(r.json()) == 50
+            r = await client.get(f"{c1}/api/runs?limit=50&offset=9000")
+            assert r.status_code == 200 and len(r.json()) == 50
+        for _ in range(20):
+            t0 = time.perf_counter()
+            r = await client.get(f"{c1}/api/runs?limit=50&offset=0")
+            http_off0_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert r.status_code == 200 and len(r.json()) == 50
+
+            t0 = time.perf_counter()
+            r = await client.get(f"{c1}/api/runs?limit=50&offset=9000")
+            http_off9000_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert r.status_code == 200 and len(r.json()) == 50
+
     return {
         "dataset": {
             "workflow_runs": int(cnt_runs),
@@ -923,6 +1116,13 @@ async def run_experiment_3(app1: FastAPI) -> dict[str, Any]:
             "naive_n_plus_1_ms": _stats(n1_ms),
             "batch_ms": _stats(batch_ms),
             "p95_speedup_x": round(_percentile(n1_ms, 95) / max(0.001, _percentile(batch_ms, 95)), 1),
+        },
+        "deep_pagination_10k_runs": {
+            "sql_offset_0_ms": _stats(off0_ms),
+            "sql_offset_9000_ms": _stats(off9000_ms),
+            "sql_keyset_cursor_ms": _stats(keyset_ms),
+            "http_api_runs_offset_0_ms": _stats(http_off0_ms),
+            "http_api_runs_offset_9000_ms": _stats(http_off9000_ms),
         },
     }
 
@@ -959,6 +1159,14 @@ async def run_experiment_2c_redis_fail_closed(
 
 
 async def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--out",
+        default="",
+        help="Optional path to save JSON benchmark report",
+    )
+    args = parser.parse_args()
+
     mysql_port = _free_port()
     redis_port = _free_port()
     up_port = _free_port()
@@ -1022,13 +1230,27 @@ async def main() -> None:
         exp2 = await run_experiment_2(app1, app2, c1, c2)
 
         print("Running Experiment 3: MySQL 8.4 Scale Benchmark (10k runs / 500k events)...")
-        exp3 = await run_experiment_3(app1)
+        exp3 = await run_experiment_3(app1, c1)
 
         print("Running Experiment 2C: Redis Outage Fail-Closed Check...")
         exp2c = await run_experiment_2c_redis_fail_closed(app1, c2, redis_ctr)
         exp2["part_2c_redis_fail_closed"] = exp2c
 
+        git_sha = "unknown"
+        git_dirty = False
+        try:
+            git_sha = subprocess.check_output(
+                ["git", "rev-parse", "--short=12", "HEAD"], cwd=ROOT_DIR, text=True
+            ).strip()
+            git_dirty = bool(
+                subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT_DIR, text=True).strip()
+            )
+        except Exception:
+            pass
         results = {
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "git_commit": git_sha,
+            "git_dirty": git_dirty,
             "environment": {
                 "mysql": "mysql:8.4 (Docker)",
                 "redis": "redis:7-alpine (Docker)",
@@ -1039,6 +1261,11 @@ async def main() -> None:
             "experiment_2_proxy_revocation": exp2,
             "experiment_3_mysql_scale": exp3,
         }
+        if args.out:
+            out_path = (ROOT_DIR / args.out).resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            print(f"Saved report to {out_path}")
         print("\n=== BENCHMARK_JSON_BEGIN ===")
         print(json.dumps(results, indent=2, ensure_ascii=False))
         print("=== BENCHMARK_JSON_END ===")

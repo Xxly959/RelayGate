@@ -5,6 +5,7 @@ import json
 import socket
 import threading
 import time
+from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -16,6 +17,7 @@ from sqlalchemy import select
 from hub import engine
 from hub.app import create_app
 from hub.config import HubSettings
+from hub.db import utcnow
 from hub.events import EventRepository
 from hub.models import RunEvent
 from hub.proxy import issue_dispatch_proxy_token, revoke_dispatch_token, sync_revoked_tokens_to_store
@@ -592,7 +594,9 @@ async def test_unknown_event_batch_quarantined_and_fanout_continues_during_waiti
                 draft_u = next(n for n in nodes_u if n.node_key == "draft")
                 dsp_u = await engine.allocate_dispatch(session, run_u, draft_u, "runner-m10-m17", 30.0)
                 assert dsp_u is not None
-                await engine.mark_running_unknown_on_startup(session)
+                await engine.expire_stale_leases(
+                    session, grace_sec=5.0, now=utcnow() + timedelta(seconds=60)
+                )
 
             conn = ctx.runner_hub._runners["runner-m10-m17"]
             await ctx.runner_hub._handle_event_batch(

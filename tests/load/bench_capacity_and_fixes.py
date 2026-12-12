@@ -44,6 +44,21 @@ from runner.ws_client import RunnerClient
 from tests.load.bench_ab_comparisons import _free_port, _start_docker_infra
 
 
+def _git_metadata() -> dict[str, Any]:
+    sha = "unknown"
+    dirty = False
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "--short=12", "HEAD"], cwd=ROOT_DIR, text=True
+        ).strip()
+        dirty = bool(
+            subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT_DIR, text=True).strip()
+        )
+    except Exception:
+        pass
+    return {"git_commit": sha, "git_dirty": dirty}
+
+
 def _percentile(values: list[float], p: float) -> float:
     if not values:
         return 0.0
@@ -481,10 +496,11 @@ async def bench_dual_hub_idempotency_and_scheduling(
             return latencies_ms
 
         try:
-            polling_lat_ms = await _measure_cross_hub_dispatch_latency(10, disable_wake=True)
-            event_driven_lat_ms = await _measure_cross_hub_dispatch_latency(10, disable_wake=False)
+            trials = 30
+            polling_lat_ms = await _measure_cross_hub_dispatch_latency(trials, disable_wake=True)
+            event_driven_lat_ms = await _measure_cross_hub_dispatch_latency(trials, disable_wake=False)
             exp_c = {
-                "trials_each": 10,
+                "trials_each": trials,
                 "poll_interval_sec": 1.0,
                 "topology": "POST /api/runs -> hub-1 (0 runners), Runner -> hub-2, Redis 7 Control Pub/Sub",
                 "polling_only_ms": _stats(polling_lat_ms),
@@ -583,11 +599,33 @@ async def bench_dual_hub_idempotency_and_scheduling(
                 cap_wall_sec = time.perf_counter() - t_cap_start
 
             async with check_db.session() as session:
-                dsp_count = await session.scalar(
-                    select(func.count()).select_from(Dispatch).where(Dispatch.run_id.in_(cap_run_ids))
+                dsp_rows = list(
+                    (
+                        await session.scalars(
+                            select(Dispatch).where(Dispatch.run_id.in_(cap_run_ids))
+                        )
+                    ).all()
                 )
-                ev_count = await session.scalar(
-                    select(func.count()).select_from(RunEvent).where(RunEvent.run_id.in_(cap_run_ids))
+                dsp_count = len(dsp_rows)
+                all_dispatches_receipted = all(d.result_received_at is not None for d in dsp_rows)
+                ev_rows = list(
+                    (
+                        await session.execute(
+                            select(RunEvent.run_id, RunEvent.run_seq)
+                            .where(
+                                RunEvent.run_id.in_(cap_run_ids),
+                                RunEvent.is_stale.is_(False),
+                            )
+                            .order_by(RunEvent.run_id.asc(), RunEvent.run_seq.asc())
+                        )
+                    ).all()
+                )
+                ev_count = len(ev_rows)
+                seqs_by_run: dict[str, list[int]] = {}
+                for rid, rseq in ev_rows:
+                    seqs_by_run.setdefault(str(rid), []).append(int(rseq or 0))
+                all_run_seqs_contiguous = len(seqs_by_run) == num_runs and all(
+                    seqs == list(range(1, len(seqs) + 1)) for seqs in seqs_by_run.values()
                 )
 
             dup_execs = sum(
@@ -596,6 +634,10 @@ async def bench_dual_hub_idempotency_and_scheduling(
                 for cnt in r.execution_counts.values()
             )
             total_runner_execs = sum(sum(r.execution_counts.values()) for r in runners)
+            assert len(completed_ids) == num_runs
+            assert dup_execs == 0
+            assert all_dispatches_receipted
+            assert all_run_seqs_contiguous
 
             exp_d = {
                 "runners": 4,
@@ -612,6 +654,12 @@ async def bench_dual_hub_idempotency_and_scheduling(
                 "runs_per_sec": round(len(completed_ids) / max(cap_wall_sec, 0.001), 2),
                 "dispatches_per_sec": round(int(dsp_count or 0) / max(cap_wall_sec, 0.001), 2),
                 "events_per_sec": round(int(ev_count or 0) / max(cap_wall_sec, 0.001), 2),
+                "correctness_assertions": {
+                    "all_runs_completed": len(completed_ids) == num_runs,
+                    "duplicate_executions_zero": dup_execs == 0,
+                    "all_dispatches_result_receipted": all_dispatches_receipted,
+                    "all_run_seqs_contiguous": all_run_seqs_contiguous,
+                },
             }
         finally:
             for r in runners:
@@ -656,6 +704,7 @@ async def main() -> None:
 
         report = {
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            **_git_metadata(),
             "infra": {"db": "mysql:8.4", "redis": "redis:7-alpine", "hubs": 2},
             "experiment_a_ack_seq_scaling": exp_a,
             **exp_bcd,

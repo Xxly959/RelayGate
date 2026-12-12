@@ -7,14 +7,15 @@ from dataclasses import dataclass
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import update
 
-from . import engine
 from .auth import seed_default_auth
 from .config import HubSettings, get_settings
 from .db import Database
 from .event_bus import EventBus, build_event_bus
 from .logging_utils import StructuredLogger, configure_logging
 from .metrics import MetricsRegistry
+from .models import RunnerRecord
 from .proxy import proxy_router
 from .proxy_store import ProxyTokenStore, build_proxy_token_store
 from .routes import router
@@ -59,15 +60,18 @@ def create_app(settings: HubSettings | None = None) -> FastAPI:
         async with ctx.db.session() as session:
             await seed_preset_templates(session)
             tenants = await seed_default_auth(session, cfg)
-            quarantined = await engine.mark_running_unknown_on_startup(session)
-            for nr in quarantined:
-                ctx.log.warning(
-                    "Quarantined in-flight node to unknown on Hub startup",
-                    run_id=nr.run_id,
-                    node_id=nr.id,
-                    dispatch_id=nr.active_dispatch_id or "",
-                    runner_id=nr.lease_owner or "",
+            # Only reset stale runner online flags belonging to this specific Hub instance;
+            # never quarantine in-flight NodeRuns globally (peer Hubs may own active tasks,
+            # and lease expiration handles truly lost runners deterministically).
+            await session.execute(
+                update(RunnerRecord)
+                .where(
+                    RunnerRecord.hub_instance_id == cfg.hub_instance_id,
+                    RunnerRecord.online.is_(True),
                 )
+                .values(online=False)
+            )
+            await session.commit()
         if cfg.auth_enabled:
             for tenant in tenants:
                 try:
@@ -102,5 +106,14 @@ def create_app(settings: HubSettings | None = None) -> FastAPI:
     dist_dir = os.path.abspath(cfg.web_dist_dir)
     if os.path.isdir(dist_dir):
         app.mount("/", StaticFiles(directory=dist_dir, html=True), name="web-spa")
+    else:
+        @app.get("/")
+        async def root_fallback() -> dict[str, object]:
+            return {
+                "service": "RelayGate Hub",
+                "status": "ok",
+                "web_ui_built": False,
+                "hint": "Run 'cd web && npm install && npm run build' to enable the Web UI, or use /api/runs, /readyz, /metrics directly.",
+            }
 
     return app

@@ -1,5 +1,7 @@
 {
-  "generated_at_utc": "2026-12-11T07:19:44.768056+00:00",
+  "generated_at_utc": "2026-12-12T03:33:27.391062+00:00",
+  "git_commit": "2c7156f5c195",
+  "git_dirty": true,
   "infra": {
     "db": "mysql:8.4",
     "redis": "redis:7-alpine",
@@ -9,27 +11,27 @@
     "events_1000": {
       "total_events": 1000,
       "batch_size": 10,
-      "legacy_total_ms": 487.5,
-      "incremental_total_ms": 517.99,
-      "speedup_total": 0.94,
+      "legacy_total_ms": 549.8,
+      "incremental_total_ms": 493.07,
+      "speedup_total": 1.12,
       "legacy_batch_ms": {
         "count": 100,
-        "min": 3.657,
-        "p50": 4.437,
-        "p95": 7.783,
-        "max": 10.062,
-        "mean": 4.873
+        "min": 3.756,
+        "p50": 5.005,
+        "p95": 7.657,
+        "max": 16.503,
+        "mean": 5.495
       },
       "incremental_batch_ms": {
         "count": 100,
-        "min": 3.471,
-        "p50": 5.052,
-        "p95": 6.686,
-        "max": 16.476,
-        "mean": 5.177
+        "min": 4.057,
+        "p50": 4.596,
+        "p95": 6.67,
+        "max": 17.126,
+        "mean": 4.929
       },
-      "tail_last_20_batches_legacy_mean_ms": 5.578,
-      "tail_last_20_batches_inc_mean_ms": 4.624,
+      "tail_last_20_batches_legacy_mean_ms": 7.587,
+      "tail_last_20_batches_inc_mean_ms": 4.749,
       "explain": {
         "legacy_rows_estimate": 1000,
         "incremental_rows_estimate": 10,
@@ -39,29 +41,29 @@
     "events_10000": {
       "total_events": 10000,
       "batch_size": 10,
-      "legacy_total_ms": 6532.0,
-      "incremental_total_ms": 4167.44,
-      "speedup_total": 1.57,
+      "legacy_total_ms": 7237.0,
+      "incremental_total_ms": 6020.08,
+      "speedup_total": 1.2,
       "legacy_batch_ms": {
         "count": 1000,
-        "min": 3.525,
-        "p50": 6.167,
-        "p95": 9.056,
-        "max": 49.402,
-        "mean": 6.53
+        "min": 3.736,
+        "p50": 6.634,
+        "p95": 11.014,
+        "max": 57.144,
+        "mean": 7.234
       },
       "incremental_batch_ms": {
         "count": 1000,
-        "min": 3.285,
-        "p50": 3.807,
-        "p95": 5.758,
-        "max": 32.114,
-        "mean": 4.165
+        "min": 4.053,
+        "p50": 4.725,
+        "p95": 10.448,
+        "max": 225.638,
+        "mean": 6.017
       },
-      "tail_last_20_batches_legacy_mean_ms": 8.294,
-      "tail_last_20_batches_inc_mean_ms": 4.139,
+      "tail_last_20_batches_legacy_mean_ms": 7.568,
+      "tail_last_20_batches_inc_mean_ms": 5.226,
       "explain": {
-        "legacy_rows_estimate": 10959,
+        "legacy_rows_estimate": 10955,
         "incremental_rows_estimate": 10,
         "incremental_extra": "Using where; Using index"
       }
@@ -76,30 +78,30 @@
     "http_5xx": 0,
     "unique_run_ids": 1,
     "db_runs_created": 1,
-    "wall_ms": 101.95
+    "wall_ms": 132.38
   },
   "experiment_c_dispatch_latency": {
-    "trials_each": 10,
+    "trials_each": 30,
     "poll_interval_sec": 1.0,
     "topology": "POST /api/runs -> hub-1 (0 runners), Runner -> hub-2, Redis 7 Control Pub/Sub",
     "polling_only_ms": {
-      "count": 10,
-      "min": 965.485,
-      "p50": 979.112,
-      "p95": 1079.984,
-      "max": 1094.063,
-      "mean": 998.529
+      "count": 30,
+      "min": 976.211,
+      "p50": 993.684,
+      "p95": 1012.943,
+      "max": 1069.27,
+      "mean": 997.099
     },
     "event_driven_wake_ms": {
-      "count": 10,
-      "min": 22.043,
-      "p50": 29.262,
-      "p95": 64.665,
-      "max": 87.019,
-      "mean": 34.041
+      "count": 30,
+      "min": 25.605,
+      "p50": 31.865,
+      "p95": 43.753,
+      "max": 75.943,
+      "mean": 33.696
     },
-    "p50_speedup": 33.46,
-    "p95_speedup": 16.7
+    "p50_speedup": 31.18,
+    "p95_speedup": 23.15
   },
   "experiment_d_multi_runner_capacity": {
     "runners": 4,
@@ -112,9 +114,15 @@
     "total_runner_executions": 96,
     "duplicate_executions": 0,
     "total_persisted_events": 704,
-    "wall_sec": 2.505,
-    "runs_per_sec": 12.78,
-    "dispatches_per_sec": 38.33,
-    "events_per_sec": 281.07
+    "wall_sec": 3.916,
+    "runs_per_sec": 8.17,
+    "dispatches_per_sec": 24.52,
+    "events_per_sec": 179.8,
+    "correctness_assertions": {
+      "all_runs_completed": true,
+      "duplicate_executions_zero": true,
+      "all_dispatches_result_receipted": true,
+      "all_run_seqs_contiguous": true
+    }
   }
 }

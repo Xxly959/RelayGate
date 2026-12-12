@@ -112,6 +112,7 @@ class Dispatch(Base):
     __table_args__ = (
         Index("ix_dispatches_node_fencing", "node_run_id", "fencing_token"),
         Index("ix_dispatches_runner_state", "runner_id", "state"),
+        Index("ix_dispatches_peer_abort_due", "peer_abort_due_at", "id"),
         _TABLE_ARGS_COMMON,
     )
 
@@ -125,20 +126,34 @@ class Dispatch(Base):
     ack_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     max_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     abort_requested_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    peer_abort_due_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    result_received_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    result_status: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    result_outcome: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class RunEventCursor(Base):
+    __tablename__ = "run_event_cursors"
+    __table_args__ = (_TABLE_ARGS_COMMON,)
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    last_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
 
 
 class RunEvent(Base):
     __tablename__ = "run_events"
     __table_args__ = (
         UniqueConstraint("dispatch_id", "seq", name="uq_run_events_dispatch_seq"),
-        Index("ix_run_events_sse", "run_id", "is_stale", "event_id"),
+        UniqueConstraint("run_id", "run_seq", name="uq_run_events_run_seq"),
+        Index("ix_run_events_sse", "run_id", "is_stale", "run_seq"),
         _TABLE_ARGS_COMMON,
     )
 
     event_id: Mapped[int] = mapped_column(EventIdType, primary_key=True, autoincrement=True)
     run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    run_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     node_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     dispatch_id: Mapped[str] = mapped_column(String(64), nullable=False)
     fencing_token: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)

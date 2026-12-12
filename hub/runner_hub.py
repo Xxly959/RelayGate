@@ -7,10 +7,11 @@ import hmac
 import json
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from datetime import timedelta
+from typing import Any, Callable
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from . import engine
 from .db import utcnow
@@ -57,7 +58,11 @@ class RunnerHub:
         self._control_task: asyncio.Task[None] | None = None
         self._wake_event = asyncio.Event()
         self._dispatch_lock = asyncio.Lock()
+        self._reconcile_cursor = ""
         self._closed = False
+        # Optional test hooks for deterministic fault injection on job.result
+        self.on_before_job_result_db: Callable[[ConnectedRunner, dict[str, Any]], Any] | None = None
+        self.on_before_job_result_ack: Callable[[ConnectedRunner, dict[str, Any]], Any] | None = None
 
     async def trigger_schedule(self, *, broadcast: bool = True) -> None:
         """Wake local and (optionally) peer Hub schedulers immediately without waiting for poll."""
@@ -90,13 +95,39 @@ class RunnerHub:
 
     async def _send_json(self, conn: ConnectedRunner, payload: dict[str, Any]) -> bool:
         async with conn.send_lock:
-            try:
-                await asyncio.wait_for(conn.ws.send_json(payload), timeout=10.0)
-                return True
-            except Exception:
-                return False
+            if payload.get("op") != "job.dispatch" or await self._dispatch_is_current(payload):
+                try:
+                    await asyncio.wait_for(conn.ws.send_json(payload), timeout=10.0)
+                    return True
+                except Exception:
+                    return False
 
-    async def request_abort(self, dispatch_id: str, reason: str = "aborted") -> None:
+        # An invalidation may have revoked the peer before its token was minted.
+        await revoke_dispatch_token(self.ctx, payload["dispatch_id"], reason="superseded_before_send")
+        return False
+
+    async def _dispatch_is_current(self, payload: dict[str, Any]) -> bool:
+        # Check after proxy issuance, serialized with outgoing abort messages.
+        # No database transaction is held open while writing to the socket.
+        async with self.ctx.db.session() as session:
+            active = await session.scalar(
+                select(Dispatch.id)
+                .join(NodeRun, NodeRun.id == Dispatch.node_run_id)
+                .join(WorkflowRun, WorkflowRun.id == Dispatch.run_id)
+                .where(
+                    Dispatch.id == payload["dispatch_id"],
+                    Dispatch.state == "running",
+                    Dispatch.abort_requested_at.is_(None),
+                    NodeRun.active_dispatch_id == Dispatch.id,
+                    NodeRun.state == "running",
+                    NodeRun.fencing_token == Dispatch.fencing_token,
+                    WorkflowRun.state.in_(("running", "waiting_human")),
+                    WorkflowRun.rework_round == payload["rework_round"],
+                )
+            )
+        return active is not None
+
+    async def request_abort(self, dispatch_id: str, reason: str = "aborted") -> bool:
         """Send job.abort locally if runner is here, else broadcast over EventBus control channel."""
         sent_local = False
         async with self.ctx.db.session() as session:
@@ -108,9 +139,44 @@ class RunnerHub:
                 conn, {"op": "job.abort", "dispatch_id": dispatch_id, "reason": reason}
             )
         if not sent_local and self.ctx.event_bus is not None:
-            await self.ctx.event_bus.publish_control(
+            return await self.ctx.event_bus.publish_control(
                 {"op": "job.abort", "dispatch_id": dispatch_id, "runner_id": runner_id, "reason": reason}
             )
+        return sent_local
+
+    async def _retry_peer_aborts(self, run_id: str | None = None, reason: str = "peer_invalidated") -> None:
+        """Drain durable peer cancellations without holding database locks across I/O."""
+        due = Dispatch.peer_abort_due_at <= utcnow()
+        stmt = select(Dispatch.id).where(due, Dispatch.result_received_at.is_(None))
+        if run_id is not None:
+            stmt = stmt.where(Dispatch.run_id == run_id)
+        async with self.ctx.db.session() as session:
+            ids = list(await session.scalars(stmt.order_by(Dispatch.peer_abort_due_at, Dispatch.id).limit(32)))
+        for dispatch_id in ids:
+            # A short lease prevents duplicate work by concurrent Hubs. A crash or
+            # publication failure leaves this row eligible for a later pass.
+            async with self.ctx.db.session() as session:
+                claimed = await session.execute(
+                    update(Dispatch)
+                    .where(Dispatch.id == dispatch_id, due, Dispatch.result_received_at.is_(None))
+                    .values(peer_abort_due_at=utcnow() + timedelta(seconds=30))
+                )
+                await session.commit()
+                if not claimed.rowcount:
+                    continue
+            try:
+                await revoke_dispatch_token(self.ctx, dispatch_id, reason=reason)
+                if not await self.request_abort(dispatch_id, reason=reason):
+                    continue
+                async with self.ctx.db.session() as session:
+                    await session.execute(
+                        update(Dispatch).where(Dispatch.id == dispatch_id).values(peer_abort_due_at=None)
+                    )
+                    await session.commit()
+            except Exception as exc:
+                self.ctx.log.warning(
+                    "Peer cleanup will retry", dispatch_id=dispatch_id, extra={"err": str(exc)}
+                )
 
     async def _control_loop(self) -> None:
         if self.ctx.event_bus is None:
@@ -160,7 +226,9 @@ class RunnerHub:
                 fencing_token=fencing_token,
             )
         if self.ctx.event_bus is not None:
-            await self.ctx.event_bus.publish_run_event(run_id, ev.event_id, ev.event_type)
+            await self.ctx.event_bus.publish_run_event(
+                run_id, int(ev.run_seq or ev.event_id), ev.event_type
+            )
 
     async def handle_ws(self, ws: WebSocket) -> None:
         await ws.accept()
@@ -272,8 +340,8 @@ class RunnerHub:
                             "reason": dec["reason"],
                         },
                     )
-                else:
-                    # Emit recovery audit event
+                elif dec.get("reason") == "claimed":
+                    # Emit recovery audit event only for live in-flight claims (not duplicate result ACKs)
                     async with self.ctx.db.session() as session:
                         dsp = await session.get(Dispatch, dec["dispatch_id"])
                         if dsp is not None:
@@ -329,6 +397,7 @@ class RunnerHub:
     async def _handle_runner_message(self, conn: ConnectedRunner, msg: dict[str, Any]) -> None:
         op = str(msg.get("op") or "")
         if op == "heartbeat":
+            aborted = []
             prev_busy = conn.busy
             conn.busy = max(0, int(msg.get("busy") or 0))
             async with self.ctx.db.session() as session:
@@ -341,11 +410,21 @@ class RunnerHub:
                     dsp_id = str(item.get("dispatch_id") or "")
                     tok = int(item.get("fencing_token") or 0)
                     dsp = await session.get(Dispatch, dsp_id)
-                    if dsp is not None and dsp.fencing_token == tok:
+                    if dsp is None or dsp.fencing_token != tok or dsp.runner_id != conn.runner_id:
+                        continue
+                    if dsp.abort_requested_at is not None and dsp.result_received_at is None:
+                        aborted.append(dsp_id)
+                    elif dsp.state == "running":
                         await engine.renew_lease(
                             session, dsp.node_run_id, tok, self.ctx.settings.lease_ttl_sec
                         )
                 await session.commit()
+            # Pub/Sub publication does not guarantee delivery. A still-active
+            # invalidated job is fenced again on its next heartbeat.
+            for dsp_id in aborted:
+                await self._send_json(
+                    conn, {"op": "job.abort", "dispatch_id": dsp_id, "reason": "stale_or_aborted"}
+                )
             if conn.busy < prev_busy and conn.has_capacity():
                 self._wake_event.set()
             return
@@ -371,33 +450,89 @@ class RunnerHub:
         events = list(msg.get("events") or [])
         replayed = bool(msg.get("replayed"))
 
+        # Step 1: Isolated read-only routing lookup (no stale snapshot carried into locked write tx)
+        async with self.ctx.db.session() as lookup_session:
+            route = (
+                await lookup_session.execute(
+                    select(Dispatch.run_id, Dispatch.node_run_id).where(Dispatch.id == dispatch_id)
+                )
+            ).first()
+        if route is None:
+            await self._send_json(
+                conn, {"op": "job.abort", "dispatch_id": dispatch_id, "reason": "unknown_dispatch"}
+            )
+            return
+        run_id, node_id = str(route[0]), str(route[1])
+
+        # Step 2: Fresh transaction obeying Lock Order: NodeRun(L2 S) -> Dispatch(L3 X) -> RunEventCursor(L4 X) -> RunEvent(L5)
+        should_renew_lease = False
         async with self.ctx.db.session() as session:
-            dsp = await session.get(Dispatch, dispatch_id)
+            if self.ctx.db.dialect == "mysql":
+                nr = await session.scalar(
+                    select(NodeRun)
+                    .where(NodeRun.id == node_id)
+                    .with_for_update(read=True)
+                    .execution_options(populate_existing=True)
+                )
+                dsp = await self.event_repo._lock_dispatch_for_update(session, dispatch_id)
+            else:
+                dsp = await self.event_repo._lock_dispatch_for_update(session, dispatch_id)
+                nr = await session.scalar(
+                    select(NodeRun)
+                    .where(NodeRun.id == node_id)
+                    .execution_options(populate_existing=True)
+                )
             if dsp is None:
+                await session.commit()
                 await self._send_json(
                     conn, {"op": "job.abort", "dispatch_id": dispatch_id, "reason": "unknown_dispatch"}
                 )
                 return
-            nr = await session.get(NodeRun, dsp.node_run_id)
-            is_stale = (
-                nr is None
-                or nr.fencing_token != fencing_token
-                or nr.active_dispatch_id != dispatch_id
-                or dsp.abort_requested_at is not None
-                or nr.state != "running"
+
+            already_accepted = (
+                dsp.result_received_at is not None
+                and dsp.fencing_token == fencing_token
+                and dsp.runner_id == conn.runner_id
+                and dsp.abort_requested_at is None
             )
+            owns_dispatch = (
+                nr is not None
+                and nr.fencing_token == dsp.fencing_token == fencing_token
+                and nr.active_dispatch_id == dispatch_id
+                and dsp.runner_id == conn.runner_id
+                and dsp.state == "running"
+                and dsp.abort_requested_at is None
+                and dsp.result_received_at is None
+            )
+            needs_claim = owns_dispatch and nr.state == "unknown"
+            is_stale = not already_accepted and not (owns_dispatch and nr.state == "running")
             inserted, ack_seq = await self.event_repo.ingest_runner_events(
                 session,
                 dispatch_id=dispatch_id,
-                run_id=dsp.run_id,
-                node_id=dsp.node_run_id,
+                run_id=run_id,
+                node_id=node_id,
                 fencing_token=fencing_token,
                 events=events,
                 is_stale=is_stale,
+                locked_dispatch=dsp,
             )
-            if not is_stale and nr is not None and nr.state == "running":
+            should_renew_lease = (
+                not is_stale
+                and not already_accepted
+                and nr is not None
+                and nr.state == "running"
+            )
+
+        if needs_claim:
+            # Do not ACK or abort: the Runner must retain its spool and claim on reconnect.
+            await self._reconnect_for_claim(conn)
+            return
+
+        # Renew lease in a separate short transaction after event commit (zero cursor/dispatch locks held)
+        if should_renew_lease:
+            async with self.ctx.db.session() as renew_session:
                 await engine.renew_lease(
-                    session, nr.id, fencing_token, self.ctx.settings.lease_ttl_sec
+                    renew_session, node_id, fencing_token, self.ctx.settings.lease_ttl_sec
                 )
 
         if replayed and events:
@@ -410,12 +545,18 @@ class RunnerHub:
         else:
             for ev in inserted:
                 if self.ctx.event_bus is not None:
-                    await self.ctx.event_bus.publish_run_event(ev.run_id, ev.event_id, ev.event_type)
+                    await self.ctx.event_bus.publish_run_event(
+                        ev.run_id, int(ev.run_seq or ev.event_id), ev.event_type
+                    )
 
         if not msg.get("suppress_ack"):
             await self._send_json(
                 conn, {"op": "event.ack", "dispatch_id": dispatch_id, "ack_seq": ack_seq}
             )
+
+    async def _reconnect_for_claim(self, conn: ConnectedRunner) -> None:
+        async with conn.send_lock:
+            await conn.ws.close(code=1012)
 
     async def _handle_job_result(self, conn: ConnectedRunner, msg: dict[str, Any]) -> None:
         dispatch_id = str(msg.get("dispatch_id") or "")
@@ -423,29 +564,79 @@ class RunnerHub:
         status = str(msg.get("status") or "failed")
         output = dict(msg.get("output") or {})
         error = str(msg.get("error") or "")
-        if dispatch_id in conn.reserved:
-            conn.reserved.discard(dispatch_id)
-        else:
-            conn.busy = max(0, conn.busy - 1)
 
-        await revoke_dispatch_token(self.ctx, dispatch_id, reason=f"job_result:{status}")
-
-        async with self.ctx.db.session() as session:
-            dsp = await session.get(Dispatch, dispatch_id)
-            if dsp is None:
+        if self.on_before_job_result_db is not None:
+            hook_res = self.on_before_job_result_db(conn, msg)
+            if asyncio.iscoroutine(hook_res):
+                hook_res = await hook_res
+            if hook_res is False:
                 return
-            outcome = await engine.apply_node_completion(
+
+        # Step 1: Isolated read-only routing lookup (no open transaction / snapshot carried into lock)
+        async with self.ctx.db.session() as lookup_session:
+            route = (
+                await lookup_session.execute(
+                    select(Dispatch.run_id, Dispatch.node_run_id).where(Dispatch.id == dispatch_id)
+                )
+            ).first()
+        if route is None:
+            await self._send_json(
+                conn, {"op": "job.abort", "dispatch_id": dispatch_id, "reason": "unknown_dispatch"}
+            )
+            return
+        run_id, node_id = str(route[0]), str(route[1])
+
+        # Step 2: Fresh locked transaction serialized per run_id (node + run + receipt + completion event atomic!)
+        async with self.ctx.db.session() as session:
+            result = await engine.process_node_completion(
                 session,
-                run_id=dsp.run_id,
-                node_run_id=dsp.node_run_id,
+                run_id=run_id,
+                node_run_id=node_id,
                 fencing_token=fencing_token,
                 dispatch_id=dispatch_id,
                 status=status,
                 output=output,
                 error=error,
+                runner_id=conn.runner_id,
+                event_repo=self.event_repo,
             )
-            run_id = dsp.run_id
-            node_id = dsp.node_run_id
+        outcome = result.outcome
+        accepted_outcome = result.accepted_outcome or status
+
+        if outcome == "ignored":
+            return
+
+        if outcome == "reclaim":
+            await self._reconnect_for_claim(conn)
+            return
+
+        if outcome == "duplicate":
+            # Converge post-commit cleanup idempotently without re-emitting events or touching runner slots
+            await revoke_dispatch_token(
+                self.ctx, dispatch_id, reason=f"job_result_duplicate:{accepted_outcome}"
+            )
+            await self._retry_peer_aborts(run_id)
+            ack_payload = {
+                "op": "job.result.ack",
+                "dispatch_id": dispatch_id,
+                "fencing_token": fencing_token,
+                "outcome": accepted_outcome,
+                "duplicate": True,
+            }
+            if self.on_before_job_result_ack is not None:
+                hook_res = self.on_before_job_result_ack(conn, ack_payload)
+                if asyncio.iscoroutine(hook_res):
+                    hook_res = await hook_res
+                if hook_res is False:
+                    return
+            await self._send_json(conn, ack_payload)
+            await self.trigger_schedule(broadcast=True)
+            return
+
+        if dispatch_id in conn.reserved:
+            conn.reserved.discard(dispatch_id)
+        else:
+            conn.busy = max(0, conn.busy - 1)
 
         if outcome == "stale":
             await self._send_json(
@@ -453,20 +644,36 @@ class RunnerHub:
             )
             return
 
+        await revoke_dispatch_token(self.ctx, dispatch_id, reason=f"job_result:{status}")
+        if result.invalidated_dispatch_ids:
+            await self._retry_peer_aborts(run_id, reason=f"peer_{outcome}")
+
         if outcome == "rework":
             self.ctx.metrics.inc("relaygate_reworks_total", trigger="review")
 
-        await self._emit_and_publish(
-            run_id=run_id,
-            node_id=node_id,
-            event_type=f"node.{outcome}",
-            payload={
-                "dispatch_id": dispatch_id,
-                "status": outcome,
-                "output": output,
-                "error": error,
-            },
-        )
+        # Broadcast ONLY the already-committed completion event; SSE DB reconcile recovers if Redis drops
+        if result.completion_event is not None and self.ctx.event_bus is not None:
+            await self.ctx.event_bus.publish_run_event(
+                run_id,
+                int(result.completion_event.run_seq or result.completion_event.event_id),
+                result.completion_event.event_type,
+            )
+        ack_payload = {
+            "op": "job.result.ack",
+            "dispatch_id": dispatch_id,
+            "fencing_token": fencing_token,
+            "outcome": outcome,
+            "duplicate": False,
+        }
+        send_ack = True
+        if self.on_before_job_result_ack is not None:
+            hook_res = self.on_before_job_result_ack(conn, ack_payload)
+            if asyncio.iscoroutine(hook_res):
+                hook_res = await hook_res
+            if hook_res is False:
+                send_ack = False
+        if send_ack:
+            await self._send_json(conn, ack_payload)
         await self.trigger_schedule(broadcast=True)
 
     async def _scheduler_loop(self) -> None:
@@ -487,12 +694,14 @@ class RunnerHub:
                 pass
 
     async def schedule_once(self) -> None:
-        # 1. Maintenance (token revocation reconciliation + lease expiration) deduplicated via Redis lock.
+        # 1. Maintenance (token revocation, lease expiration, bounded stuck-run reconciliation)
         lock_token = await self.scheduler_lock.acquire("scheduler", ttl_ms=1500)
         if lock_token is not None:
             try:
                 await sync_revoked_tokens_to_store(self.ctx)
                 await self._expire_leases_pass()
+                await self._reconcile_runs_pass()
+                await self._retry_peer_aborts()
             finally:
                 await self.scheduler_lock.release("scheduler", lock_token)
 
@@ -521,6 +730,17 @@ class RunnerHub:
                 event_type="node.unknown",
                 payload={"node_key": nr.node_key, "dispatch_id": nr.active_dispatch_id},
             )
+
+    async def _reconcile_runs_pass(self, batch_limit: int = 50) -> list[str]:
+        reconciled, next_cursor = await engine.reconcile_stuck_runs(
+            self.ctx.db,
+            batch_limit=batch_limit,
+            after_run_id=self._reconcile_cursor,
+        )
+        self._reconcile_cursor = next_cursor
+        for rid in reconciled:
+            self.ctx.log.warning("Reconciled stuck workflow run state", run_id=rid)
+        return reconciled
 
     def _pick_runner(self, harness: str) -> ConnectedRunner | None:
         candidates = [
@@ -573,26 +793,28 @@ class RunnerHub:
                     continue
                 dag = dag_by_tpl[run.template_id]
                 node_rows = nodes_by_run.get(run.id, [])
-                candidates = engine.compute_ready_nodes(dag, node_rows)
+                # Locking the first candidate may refresh every row in this session.
+                expected_round = run.rework_round
+                candidates = [(n, n.fencing_token) for n in engine.compute_ready_nodes(dag, node_rows)]
 
-                for nr in candidates:
+                for nr, expected_token in candidates:
                     if nr.node_type == "approval":
                         continue
                     runner = self._pick_runner(nr.harness)
                     if runner is None:
                         continue
-                    handoff = engine.build_handoff_context(run, dag, node_rows, nr)
                     dsp = await engine.allocate_dispatch(
                         session,
                         run,
                         nr,
                         runner.runner_id,
                         lease_ttl_sec=self.ctx.settings.lease_ttl_sec,
+                        expected_round=expected_round,
+                        expected_token=expected_token,
                     )
                     if dsp is None:
                         continue
-                    runner.reserved.add(dsp.id)
-
+                    handoff = engine.build_handoff_context(run, dag, node_rows, nr)
                     spec = dag.nodes_by_key[nr.node_key]
                     overrides = dict(run.harness_overrides_json or {})
                     budget = (overrides.get("budget_overrides") or {}).get(nr.node_key, {})
@@ -638,10 +860,14 @@ class RunnerHub:
                             "max_requests": max_requests,
                         },
                     }
-                    ok = await self._send_json(runner, dispatch_msg)
-                    if not ok:
-                        runner.reserved.discard(dsp.id)
-                    else:
+                    ok = False
+                    runner.reserved.add(dsp.id)
+                    try:
+                        ok = await self._send_json(runner, dispatch_msg)
+                    finally:
+                        if not ok:
+                            runner.reserved.discard(dsp.id)
+                    if ok:
                         self.ctx.metrics.inc(
                             "relaygate_dispatches_total",
                             harness=nr.harness,

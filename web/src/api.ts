@@ -144,19 +144,65 @@ export async function postNodeAction(
   });
 }
 
-export function loadStoredEventCursor(runId: string): number {
+const CURSOR_KEY_PREFIX = "rg_last_cursor_";
+const LEGACY_CURSOR_KEY_PREFIX = "rg_last_event_";
+
+export interface StoredEventCursor {
+  wire: string;
+  runSeq: number;
+  isLegacy: boolean;
+}
+
+export function formatRunSeqCursor(runSeq: number): string {
+  const n = Math.max(0, Math.floor(runSeq));
+  return n > 0 ? `rseq:${n}` : "";
+}
+
+export function parseCursorRunSeq(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("rseq:")) {
+    const parsed = Number(trimmed.slice(5));
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  }
+  return 0;
+}
+
+export function loadStoredEventCursor(runId: string): StoredEventCursor {
   try {
-    const raw = sessionStorage.getItem(`rg_last_event_${runId}`);
-    const parsed = raw ? Number(raw) : 0;
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    const v2 = sessionStorage.getItem(`${CURSOR_KEY_PREFIX}${runId}`);
+    const v2Seq = parseCursorRunSeq(v2);
+    if (v2Seq > 0) {
+      return { wire: formatRunSeqCursor(v2Seq), runSeq: v2Seq, isLegacy: false };
+    }
+    // Migrate legacy global event_id cursor cleanly by tagging as eid:<id> for server-side translation
+    const legacyRaw = sessionStorage.getItem(`${LEGACY_CURSOR_KEY_PREFIX}${runId}`);
+    const legacyParsed = legacyRaw ? Number(legacyRaw) : 0;
+    if (Number.isFinite(legacyParsed) && legacyParsed > 0) {
+      return { wire: `eid:${Math.floor(legacyParsed)}`, runSeq: 0, isLegacy: true };
+    }
+    return { wire: "", runSeq: 0, isLegacy: false };
   } catch {
-    return 0;
+    return { wire: "", runSeq: 0, isLegacy: false };
   }
 }
 
-export function saveStoredEventCursor(runId: string, eventId: number): void {
+export function saveStoredEventCursor(runId: string, runSeq: number): void {
   try {
-    sessionStorage.setItem(`rg_last_event_${runId}`, String(eventId));
+    const wire = formatRunSeqCursor(runSeq);
+    if (wire) {
+      sessionStorage.setItem(`${CURSOR_KEY_PREFIX}${runId}`, wire);
+    }
+    sessionStorage.removeItem(`${LEGACY_CURSOR_KEY_PREFIX}${runId}`);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearStoredEventCursor(runId: string): void {
+  try {
+    sessionStorage.removeItem(`${CURSOR_KEY_PREFIX}${runId}`);
+    sessionStorage.removeItem(`${LEGACY_CURSOR_KEY_PREFIX}${runId}`);
   } catch {
     // ignore storage errors
   }
@@ -171,20 +217,28 @@ export interface StreamHandlers {
 
 export function connectRunEventStream(
   runId: string,
-  initialCursor: number,
+  initialCursor: StoredEventCursor,
   handlers: StreamHandlers,
   signal: AbortSignal
 ): void {
-  let cursor = Math.max(initialCursor, loadStoredEventCursor(runId));
+  const stored = loadStoredEventCursor(runId);
+  let runSeq = Math.max(initialCursor.runSeq, stored.runSeq);
+  let wireCursor = runSeq > 0 ? formatRunSeqCursor(runSeq) : initialCursor.wire || stored.wire;
 
   const parseSseBlock = (block: string) => {
-    let evId: number | null = null;
+    let headerRunSeq = 0;
     const dataLines: string[] = [];
     for (const line of block.split("\n")) {
       if (!line || line.startsWith(":")) continue;
       if (line.startsWith("id:")) {
-        const parsed = Number(line.slice(3).trim());
-        if (Number.isFinite(parsed)) evId = parsed;
+        const rawId = line.slice(3).trim();
+        const parsedV2 = parseCursorRunSeq(rawId);
+        if (parsedV2 > 0) {
+          headerRunSeq = parsedV2;
+        } else {
+          const parsedNum = Number(rawId);
+          if (Number.isFinite(parsedNum) && parsedNum > 0) headerRunSeq = Math.floor(parsedNum);
+        }
       } else if (line.startsWith("data:")) {
         dataLines.push(line.slice(5).trimStart());
       }
@@ -192,10 +246,13 @@ export function connectRunEventStream(
     if (dataLines.length === 0) return;
     try {
       const frame = JSON.parse(dataLines.join("\n")) as RunEventFrame;
-      const resolvedId = Number(frame.event_id || evId || 0);
-      if (resolvedId > cursor) {
-        cursor = resolvedId;
-        saveStoredEventCursor(runId, cursor);
+      const resolvedSeq = Number(frame.run_seq || headerRunSeq || frame.event_id || 0);
+      if (resolvedSeq > runSeq) {
+        runSeq = resolvedSeq;
+        wireCursor = formatRunSeqCursor(runSeq);
+        frame.run_seq = resolvedSeq;
+        frame.cursor = wireCursor;
+        saveStoredEventCursor(runId, runSeq);
         handlers.onEvent(frame);
       }
     } catch {
@@ -209,7 +266,7 @@ export function connectRunEventStream(
       handlers.onStatusChange(attempt === 0 ? "connecting" : "reconnecting");
       try {
         const headers: Record<string, string> = withAuthHeaders({ Accept: "text/event-stream" });
-        if (cursor > 0) headers["Last-Event-ID"] = String(cursor);
+        if (wireCursor) headers["Last-Event-ID"] = wireCursor;
         const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/events`, {
           method: "GET",
           headers,

@@ -84,6 +84,7 @@ class DispatchSpool:
                 "max_seq": 0,
                 "ack_seq": 0,
                 "result_sent": False,
+                "result_acked": False,
                 "result_payload": None,
             }
             _atomic_write_json(meta_file, meta)
@@ -159,6 +160,7 @@ class DispatchSpool:
         state: str,
         result_payload: dict[str, Any] | None = None,
         result_sent: bool = False,
+        result_acked: bool | None = None,
     ) -> None:
         with self._lock:
             meta = self.get_meta(dispatch_id)
@@ -167,6 +169,10 @@ class DispatchSpool:
             meta["state"] = state
             meta["result_payload"] = result_payload
             meta["result_sent"] = bool(result_sent)
+            if result_acked is None:
+                meta["result_acked"] = state == "aborted"
+            else:
+                meta["result_acked"] = bool(result_acked)
             _atomic_write_json(self._meta_path(dispatch_id), meta)
 
     def mark_result_sent(self, dispatch_id: str) -> None:
@@ -177,8 +183,18 @@ class DispatchSpool:
             meta["result_sent"] = True
             _atomic_write_json(self._meta_path(dispatch_id), meta)
 
+    def mark_result_acked(self, dispatch_id: str) -> None:
+        """Mark dispatch terminal result durably confirmed by Hub job.result.ack."""
+        with self._lock:
+            meta = self.get_meta(dispatch_id)
+            if meta is None:
+                return
+            meta["result_sent"] = True
+            meta["result_acked"] = True
+            _atomic_write_json(self._meta_path(dispatch_id), meta)
+
     def active_dispatches(self) -> list[dict[str, Any]]:
-        """Return all dispatches that are still running OR have unacked events / unsent result."""
+        """Return all dispatches that are still running OR have unacked events / unacked result."""
         with self._lock:
             out: list[dict[str, Any]] = []
             if not self.root.is_dir():
@@ -191,10 +207,11 @@ class DispatchSpool:
                 state = str(meta.get("state") or "")
                 if state in {"aborted"}:
                     continue
+                result_acked = bool(meta.get("result_acked", False))
                 needs_claim = (
                     state == "running"
                     or int(meta.get("ack_seq") or 0) < int(meta.get("max_seq") or 0)
-                    or (state in {"succeeded", "failed"} and not meta.get("result_sent"))
+                    or (state in {"succeeded", "failed"} and not result_acked)
                 )
                 if needs_claim:
                     out.append(meta)
