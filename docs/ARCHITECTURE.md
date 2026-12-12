@@ -1,30 +1,28 @@
 # RelayGate 架构与协议设计文档
 
+[返回首页](../README.md) · [运行与配置](SETUP.md) · [故障演练](RELIABILITY.md)
+
 ## 1. 系统整体架构
 
-RelayGate 采用三层清晰架构：`web/`（极薄单页控制台）→ `hub/`（控制面与模型代理）→ `runner/`（独立执行面 CLI）。生产环境支持多 Hub 实例部署（Nginx + Hub-1/Hub-2 + MySQL 8.4 + Redis 7 + Runner），本地开发支持零外部依赖单机模式（SQLite WAL + InMemory）。
+本地演示使用一个 Hub、SQLite 和内存通知。下图展示 [Docker Compose](../docker-compose.yml) 的双实例拓扑。两个 Hub 共享工作流与事件记录，浏览器和执行端可连接不同实例。
 
 ```mermaid
 flowchart TB
-    User["操作员浏览器 (React SPA)"] -->|REST + Idempotency-Key / SSE Last-Event-ID| Nginx["Nginx (proxy_buffering off / WS Upgrade)"]
-    Nginx --> Hub1["Hub-1 (FastAPI + WS + Model Proxy)"]
-    Nginx --> Hub2["Hub-2 (FastAPI + WS + Model Proxy)"]
-
-    Hub1 <-->|唯一真值源 SQL / CAS| DB[("MySQL 8.4 (asyncmy) / SQLite WAL (aiosqlite)")]
-    Hub2 <-->|唯一真值源 SQL / CAS| DB
-
-    Hub1 <-->|Pub/Sub + Token Lua| Redis[("Redis 7 / InMemory Fallback")]
-    Hub2 <-->|Pub/Sub + Token Lua| Redis
-
-    Runner["独立 Runner CLI (JSONL Spool + ExecutionBackend)"] <-->|WS Control + Claim Handshake| Nginx
-    Runner -->|POST /proxy/v1/chat/completions (Short-TTL Token)| Nginx
-    Hub1 -->|UPSTREAM_OPENAI_API_KEY (Hub-only)| Upstream["Upstream LLM API"]
-    Hub2 -->|UPSTREAM_OPENAI_API_KEY (Hub-only)| Upstream
-
-    Runner --> Backend["ExecutionBackend (verify 确定性校验: Local / Docker --network none)"]
-    Backend --> Verify["verify (命令执行 + SHA-256 产物防污染)"]
-    Runner --> Agent["agent / review (PiAdapter / DeepSeekAcpAdapter / Mock · 进程组 + 环境变量白名单隔离)"]
+    Web["浏览器 · React"] <-->|"REST / SSE"| Proxy["Nginx"]
+    Runner["Runner · 本地事件日志"] <-->|"WebSocket / 模型请求"| Proxy
+    Proxy --> H1["Hub 1 · FastAPI"]
+    Proxy --> H2["Hub 2 · FastAPI"]
+    H1 --> DB[("MySQL 8.4")]
+    H2 --> DB
+    H1 <--> Redis[("Redis 7")]
+    H2 <--> Redis
+    H1 --> Model["上游模型 API"]
+    H2 --> Model
 ```
+
+- **浏览器**通过 REST 创建和审批任务。写请求携带 `Idempotency-Key`，SSE 重连时使用 `Last-Event-ID: rseq:N`。
+- **执行端**通过 WebSocket 认领任务、发送心跳和上报结果，通过 `POST /proxy/v1/chat/completions` 请求模型。Pi、DeepSeek ACP 和 Mock 适配器运行在执行端。校验命令可选本地或 Docker 执行。
+- **两个 Hub** 将状态和事件写入 MySQL，通过 Redis 通知其他实例并协调模型配额。Nginx 对事件流关闭响应缓冲，并为 WebSocket 转发升级请求。
 
 ---
 
@@ -132,38 +130,30 @@ flowchart TB
 
 ```mermaid
 sequenceDiagram
-    participant R as Runner (JSONL Spool)
-    participant H1 as Hub-1 (WS)
-    participant DB as MySQL / SQLite
-    participant Red as Redis Pub/Sub
-    participant H2 as Hub-2 (SSE)
-    participant W as Web Client
-
-    R->>H1: hello {runner_id, harnesses, active_dispatches: [{dispatch_id, fencing_token, state, max_seq}]}
-    H1->>DB: adjudicate_reconnect_claim() CAS检查
-    alt 仍为 unknown 且 fencing_token 匹配
-        H1-->>R: welcome {claim_decisions: [{dispatch_id, action: "claim", ack_seq}]}
-        R->>H1: event.batch {dispatch_id, fencing_token, events[ack_seq+1..], replayed: true}
-        H1->>DB: 按序锁 NodeRun(S)/Dispatch(X)/RunEventCursor(X) + 负值哨兵幂等入库 + 分配 run_seq
-        H1->>Red: PUBLISH relaygate:run:<run_id>
-        H1-->>R: event.ack {dispatch_id, ack_seq}
-        R->>H1: job.result {dispatch_id, fencing_token, status, output}
-        H1->>DB: 单事务按序锁 Run/Nodes/Dispatches/Cursor 原子推进状态、写入凭据与 hubres 完成事件
-        H1->>Red: PUBLISH 已提交的完成事件 + 吊销 Proxy Token
-        H1-->>R: job.result.ack {dispatch_id, fencing_token, outcome, duplicate}
-    else 已被人工重派(fencing_token更大) 或已取消/终态
-        H1-->>R: welcome {claim_decisions: [{dispatch_id, action: "abort"}]}
-        H1-->>R: job.abort {dispatch_id}
-        Note over R: Runner 立即终止本地子进程树，旧帧落库标 is_stale=true (run_seq=NULL)
+    participant R as Runner
+    participant A as Hub 1
+    participant D as 数据库
+    participant B as Hub 2
+    participant W as 浏览器
+    R->>A: hello · 上报执行中的派发
+    A->>D: 核对执行权和租约
+    alt 允许原执行端认领
+        A-->>R: claim · 返回 ack_seq
+        R->>A: event.batch · 补发未确认事件
+        A->>D: 去重并分配 run_seq
+        A-->>R: event.ack
+        R->>A: job.result
+        A->>D: 提交状态、接收凭据和完成事件
+        A-->>B: 通过 Redis 通知有新事件
+        A-->>R: job.result.ack
+    else 派发已失效
+        A-->>R: job.abort
     end
-
-    W->>H2: GET /api/runs/{id}/events (Last-Event-ID: rseq:K)
-    H2->>Red: SUBSCRIBE relaygate:run:<run_id>
-    H2->>DB: SELECT ... WHERE run_id=:id AND is_stale=FALSE AND run_seq > K ORDER BY run_seq ASC
-    loop SSE 推流 + 兜底扫表和解
-        Red-->>H2: notify(run_id) -> 查 DB run_seq > last_sent
-        H2->>DB: 每 SSE_RECONCILE_INTERVAL_SEC (默认5s) 增量扫表兜底
-        H2-->>W: id: rseq:<run_seq>\nevent: <type>\ndata: <json>
+    W->>B: SSE 重连 · 携带上次游标
+    loop 收到通知或定时补查
+        B->>D: 按 run_seq 补读可见事件
+        D-->>B: 已提交的增量事件
+        B-->>W: SSE 事件和新游标
     end
 ```
 
@@ -174,22 +164,24 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> pending
-    pending --> queued: 上游均 succeeded 且无同工作区可写冲突
-    queued --> running: 派发 dispatch + 签发 Lease & fencing_token
-    running --> unknown: Lease+Grace 超时（UPDATE 原子校验 state + fencing_token + lease_expires_at < cutoff）
-    unknown --> running: 原 Runner 重连且 fencing_token 匹配 -> claim 恢复
-    unknown --> queued: 人工 redispatch (fencing_token += 1)
-    unknown --> failed: 人工 mark_failed
-    unknown --> cancelled: 人工 cancel
-    running --> waiting_human: approval 节点进入人工签收
-    running --> succeeded: agent/verify/review(pass) 成功
-    running --> failed: 执行异常 / readonly越权 / verify产物污染 / 预算熔断
-    running --> rework: review(block) 触发返工
-    waiting_human --> succeeded: 人工 approve
-    waiting_human --> rework: 人工 reject
-    rework --> pending: rework_round < max_rework_rounds (回退至最近上游agent或rework_target)
-    rework --> blocked: rework_round >= max_rework_rounds (等待人工接管)
+    pending --> running: 依赖满足并派发
+    pending --> waiting_human: 审批节点就绪
+    running --> unknown: 租约过期
+    unknown --> running: 原执行端认领
+    unknown --> queued: 人工重派
+    queued --> running: 重新派发
+    unknown --> failed: 人工标记失败
+    unknown --> cancelled: 人工取消
+    running --> succeeded: 执行成功
+    running --> failed: 执行失败
+    running --> rework: 复核退回
+    waiting_human --> succeeded: 签收
+    waiting_human --> rework: 驳回
+    rework --> pending: 重置受影响节点
+    rework --> blocked: 达到返工上限
 ```
+
+图中 `rework` 表示返工决策。默认最多返工 3 轮，可通过模板指定 `rework_target`。同一工作区内的写入步骤必须依次执行，显式使用互不重叠子目录的步骤可以并行。
 
 > 进入 `unknown` 后 Hub 不自动重派。若原 Runner 持匹配的 `dispatch_id` 和 `fencing_token` 上报事件或结果，Hub 暂存隔离事件，不确认事件或结果，并关闭连接以触发重新认领。认领成功后，Runner 从本地 Spool 重放未确认数据。已被取代、取消或归属不符的派发仍会收到 `job.abort`。
 

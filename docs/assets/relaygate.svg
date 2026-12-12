@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 178" width="1120" height="178" role="img" aria-labelledby="title description">
+  <title id="title">RelayGate</title>
+  <desc id="description">Code and test, run two independent reviews, then request human approval.</desc>
+  <defs>
+    <linearGradient id="night" y2="1" x2="1">
+      <stop stop-color="#11152b"/><stop offset=".56" stop-color="#20205a"/><stop offset="1" stop-color="#101a32"/>
+    </linearGradient>
+    <linearGradient id="tile" x2="1" y2="1">
+      <stop stop-color="#9386ff"/><stop offset="1" stop-color="#4b40ed"/>
+    </linearGradient>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r="1" fill="#a5b4fc" opacity=".23"/>
+    </pattern>
+    <g id="step">
+      <rect x="-25" y="-25" width="50" height="50" rx="14" fill="#1b2748" stroke="#818cf8" stroke-width="1.7"/>
+    </g>
+  </defs>
+  <rect width="1120" height="178" rx="18" fill="url(#night)"/>
+  <rect x="480" y="8" width="624" height="161" fill="url(#grid)"/>
+  <rect x="48" y="51" width="76" height="76" rx="21" fill="url(#tile)" stroke="#ada6ff"/>
+  <g fill="none" stroke="white" stroke-linecap="round" stroke-width="3.6">
+    <path d="M70 76v26m0-13h8c10 0 6-13 17-13m-17 13c10 0 6 13 17 13"/>
+    <circle cx="70" cy="72" r="4.5"/><circle cx="70" cy="106" r="4.5"/>
+    <circle cx="100" cy="76" r="4.5"/><circle cx="100" cy="102" r="4.5"/>
+  </g>
+  <g font-family="Inter,Segoe UI,Arial,sans-serif">
+    <text x="145" y="95" font-size="56" font-weight="700" letter-spacing="-2" fill="white">RelayGate</text>
+    <text x="148" y="126" font-size="19" fill="#c8ccfa" letter-spacing=".4">Multi-agent coding workflows</text>
+  </g>
+  <g fill="none" stroke-linecap="round" stroke-width="2.5">
+    <path d="M579 89H712M712 89C788 89 761 44 831 44H860M712 89C788 89 761 134 831 134H860" stroke="#9297fc"/>
+    <path d="M860 44H889C959 44 932 89 1008 89H1032M860 134H889C959 134 932 89 1008 89" stroke="#62d9c9"/>
+  </g>
+  <g fill="#cbd5ff"><circle cx="646" cy="89" r="4"/><circle cx="790" cy="53" r="4"/><circle cx="790" cy="125" r="4"/></g>
+  <g fill="#98f6db"><circle cx="929" cy="53" r="4"/><circle cx="929" cy="125" r="4"/></g>
+  <use href="#step" x="579" y="89"/><use href="#step" x="712" y="89"/>
+  <use href="#step" x="860" y="44"/><use href="#step" x="860" y="134"/>
+  <rect x="1007" y="64" width="50" height="50" rx="14" fill="#103b41" stroke="#60e3c1" stroke-width="1.7"/>
+  <g fill="none" stroke="#d8ddff" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M571 82l-7 7 7 7m16-14 7 7-7 7m-5-18-6 22"/>
+    <path d="M701 81l8 8-8 8m12 0h11"/>
+    <path d="M845 44q15-20 30 0-15 20-30 0Z"/><circle cx="860" cy="44" r="4"/>
+    <path d="M860 120l11 5v8q0 9-11 15-11-6-11-15v-8Z"/><path d="M855 133l4 4 6-7"/>
+    <path d="M1021 89l8 8 15-17" stroke="#8af7d5" stroke-width="3.5"/>
+  </g>
+  <g text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="14" font-weight="600" fill="#c0caff">
+    <text x="579" y="139">Draft</text><text x="712" y="139">Verify</text>
+    <text x="860" y="94">Review</text><text x="1032" y="139" fill="#8af7d5">Sign off</text>
+  </g>
+</svg>
